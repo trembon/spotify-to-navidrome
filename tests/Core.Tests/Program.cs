@@ -40,11 +40,14 @@ Equal("Rock & Roll", SpotifyHtmlSource.ParseTrackAlbum("""
 
 Equal(song, TrackMatcher.Match(track, [song], .85));
 Equal(song, TrackMatcher.Match(track with { Album = "Other Release" }, [song], .85));
-Equal(null, TrackMatcher.Match(track, [song, song with { Id = "another" }], .85));
+var otherRelease = song with { Id = "another", Album = "Other" };
+Equal(otherRelease, TrackMatcher.Match(track, [song, otherRelease], .85));
+Equal(otherRelease, TrackMatcher.Match(track, [otherRelease, song], .85));
+Equal(song, TrackMatcher.Match(track, [otherRelease with { Duration = 211 }, song], .85));
 Equal(null, TrackMatcher.Match(track, [song with { Title = "Une chanson (Live)" }], .85));
 Equal(null, TrackMatcher.Match(track, [song with { Duration = 230 }], .85));
 Equal(null, TrackMatcher.Match(track with { DurationMs = 215000 }, [song], .9));
-Equal(song, TrackMatcher.Match(track with { Album = "First Album" }, [song, song with { Id = "another", Album = "Other" }], .85));
+Equal(song, TrackMatcher.Match(track with { Album = "First Album" }, [song, otherRelease], .85));
 
 var directory = Directory.CreateTempSubdirectory("spotify-navidrome-tests-");
 try

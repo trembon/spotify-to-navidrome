@@ -120,15 +120,23 @@ public static partial class TrackMatcher
 
     public static NavSong? Match(SpotifyTrack track, IEnumerable<NavSong> candidates, double threshold)
     {
-        var ranked = candidates.Where(song => !string.IsNullOrWhiteSpace(song.Id)).DistinctBy(song => song.Id)
-            .Select(song => (Song: song, Score: Score(track, song))).OrderByDescending(item => item.Score).Take(2).ToArray();
-        return ranked.Length > 0 && ranked[0].Score >= threshold &&
-            (ranked.Length == 1 || ranked[0].Score - ranked[1].Score >= 0.04999) ? ranked[0].Song : null;
+        return candidates.Where(song => !string.IsNullOrWhiteSpace(song.Id)).DistinctBy(song => song.Id)
+            .Select(song =>
+            {
+                var durationDifference = DurationDifferenceMs(track.DurationMs, song.Duration * 1000L);
+                return (Song: song, Score: Score(track, song, durationDifference), DurationDifference: durationDifference);
+            })
+            .Where(item => item.Score >= threshold)
+            .OrderByDescending(item => item.Score)
+            .ThenBy(item => item.DurationDifference ?? long.MaxValue)
+            .ThenBy(item => item.Song.Id, StringComparer.Ordinal)
+            .Select(item => item.Song)
+            .FirstOrDefault();
     }
 
     public static string Query(SpotifyTrack track) => $"{track.Artists[0]} {Decorations().Replace(track.Title, "").Trim()}";
 
-    private static double Score(SpotifyTrack track, NavSong song)
+    private static double Score(SpotifyTrack track, NavSong song, long? durationDifference)
     {
         if (!HasMatchingTitle(track.Title, song.Title) ||
             !track.Artists.Any(artist => Normalize(artist) == Normalize(song.Artist) || Normalize(artist) == Normalize(song.AlbumArtist)))
@@ -136,7 +144,6 @@ public static partial class TrackMatcher
             return -1;
         }
 
-        var durationDifference = DurationDifferenceMs(track.DurationMs, song.Duration * 1000L);
         if (durationDifference is > MaximumDurationDifferenceMs)
         {
             return -1;
