@@ -36,6 +36,10 @@ public sealed class SpotifyNavidromeImportListSettings : IImportListSettings
     [FieldDefinition(8, Label = "Warn About Missing Tracks", Type = FieldType.Checkbox)]
     public bool WarnAboutMissingTracks { get; set; } = true;
 
+    [FieldDefinition(9, Label = "Report Output Folder", Type = FieldType.Textbox,
+        HelpText = "Absolute path visible to Lidarr, such as /reports in Docker. Leave blank to disable the HTML report for this list.")]
+    public string ReportOutputFolder { get; set; } = "";
+
     internal string[] PlaylistIds => (Playlists ?? []).Select(SpotifyHtmlSource.PlaylistId).OfType<string>()
         .Distinct(StringComparer.Ordinal).ToArray();
 

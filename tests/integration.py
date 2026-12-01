@@ -120,7 +120,8 @@ def serve_fixtures():
 
 
 def docker(*args, capture=False, check=True):
-    return subprocess.run(['docker', *args], check=check, text=True, capture_output=capture, timeout=180).stdout
+    return subprocess.run(['docker', *args], check=check, encoding='utf-8', errors='replace',
+                          capture_output=capture, timeout=180).stdout
 
 
 def api(base, headers, path, data=None, method=None):
@@ -160,8 +161,8 @@ def run_integration(work, archive, from_github):
     suffix = uuid.uuid4().hex[:10]
     network = 'spotify-navidrome-test-' + suffix
     lidarr, nav, fixture = (network + '-' + service for service in ('lidarr', 'navidrome', 'fixture'))
-    lidarr_config, library, media, fixtures = (work / name for name in ('lidarr', 'library', 'media', 'fixtures'))
-    for directory in (lidarr_config, library, media, fixtures):
+    lidarr_config, library, media, fixtures, reports = (work / name for name in ('lidarr', 'library', 'media', 'fixtures', 'reports'))
+    for directory in (lidarr_config, library, media, fixtures, reports):
         directory.mkdir()
     shutil.copyfile(__file__, fixtures / 'integration.py')
     openssl_config = fixtures / 'openssl.cnf'
@@ -190,7 +191,8 @@ def run_integration(work, archive, from_github):
                '-e', 'ND_SCANNER_SCHEDULE=0', '-e', 'ND_ENABLEINSIGHTSCOLLECTOR=false', *mount(media, '/music'), NAVIDROME, capture=True)
         ownership = ['-e', f'PUID={os.getuid()}', '-e', f'PGID={os.getgid()}'] if hasattr(os, 'getuid') else []
         docker('run', '-d', '--name', lidarr, '--network', network, '-p', '127.0.0.1::8686', *ownership,
-               *mount(lidarr_config, '/config'), *mount(library, '/music'), *mount(fixtures, '/test-certs'), LIDARR, capture=True)
+               *mount(lidarr_config, '/config'), *mount(library, '/music'), *mount(fixtures, '/test-certs'),
+               *mount(reports, '/reports'), '--mount', f'type=bind,src={reports},dst=/reports-readonly,readonly', LIDARR, capture=True)
 
         lid = functools.partial(api, server_url(lidarr, 8686), {'X-Api-Key': key})
         nav_url = server_url(nav, 4533)
@@ -220,6 +222,8 @@ def run_integration(work, archive, from_github):
         assert schema['shouldMonitor'] == 'entireArtist', schema['shouldMonitor']
         assert schema['minRefreshInterval'] == '06:00:00', schema['minRefreshInterval']
         assert any(plugin['name'] == 'spotify-to-navidrome' for plugin in lid('/api/v1/system/plugins'))
+        report_field = next(field for field in schema['fields'] if field['name'] == 'reportOutputFolder')
+        assert report_field['label'] == 'Report Output Folder' and not report_field.get('value'), report_field
         if from_github and archive is not None:
             with ZipFile(archive) as package:
                 for name in PLUGIN_FILES:
@@ -250,9 +254,10 @@ def run_integration(work, archive, from_github):
 
         def add_track(index):
             artist = ARTISTS[ARTIST_FOR_TRACK[index]]
+            album = 'Fixture Compilation' if index == 2 else albums_for(artist)[0]
             docker('exec', nav, 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
                    '-i', 'anullsrc=r=8000:cl=mono', '-t', '12', '-metadata', f'title={TITLES[index]}',
-                   '-metadata', f'artist={artist}', '-metadata', f'album={albums_for(artist)[0]}', f'/music/{index}.flac')
+                   '-metadata', f'artist={artist}', '-metadata', f'album={album}', f'/music/{index}.flac')
 
         def scan_for(index):
             subsonic('startScan', 'admin')
@@ -273,11 +278,22 @@ def run_integration(work, archive, from_github):
             command = lid(f'/api/v1/command/{command_id}')
             return command if command['status'] in ('completed', 'failed', 'aborted') else None
 
+        def update_list(list_id, *, enabled=None, report_folder=None):
+            path = f'/api/v1/importlist/{list_id}'
+            definition = lid(path)
+            if enabled is not None:
+                definition['enableAutomaticAdd'] = enabled
+            if report_folder is not None:
+                next(field for field in definition['fields'] if field['name'] == 'reportOutputFolder')['value'] = report_folder
+            lid(path, definition, 'PUT')
+
         ids = []
+        report_file = reports / 'playlist-status.html'
         for index, mode in enumerate(('entireArtist', 'specificAlbum', 'none')):
             settings = dict(playlists=[LISTS[index], f'https://open.spotify.com/playlist/{LISTS[index]}'],
-                            navidromeUrl='http://navidrome:4533', username='sync', password=PASSWORD)
-            definition = {**schema, 'name': 'Fixture ' + mode, 'shouldMonitor': mode, 'enableAutomaticAdd': True,
+                            navidromeUrl='http://navidrome:4533', username='sync', password=PASSWORD,
+                            reportOutputFolder='/reports/' if index == 1 else '/reports')
+            definition = {**schema, 'name': 'Fixture ' + mode, 'shouldMonitor': mode, 'enableAutomaticAdd': False,
                           'rootFolderPath': '/music', 'qualityProfileId': quality, 'metadataProfileId': metadata,
                           'shouldSearch': False, 'shouldMonitorExisting': False,
                           'fields': [{**field, 'value': settings.get(field['name'], field.get('value'))}
@@ -285,8 +301,28 @@ def run_integration(work, archive, from_github):
             lid('/api/v1/importlist/test', definition)
             if index == 0:
                 assert not subsonic('getPlaylists')['playlists'].get('playlist'), 'Test wrote a playlist'
+                assert not report_file.exists(), 'Test wrote a playlist report'
             ids.append(lid('/api/v1/importlist', definition)['id'])
-            refresh(ids[-1])
+
+        # Lidarr can sync a list automatically when it is saved. Enable the fixtures in order.
+        update_list(ids[0], enabled=True)
+        refresh(ids[0])
+        report = report_file.read_text(encoding='utf-8')
+        assert '<strong>Current</strong> · 2/3 found in Navidrome' in report
+        assert report.count('<strong>Pending</strong>') == 2
+        assert report.count('<tr data-status="found">') == 2
+        assert report.count('<tr data-status="missing">') == 1
+        assert report.index(TITLES[1]) < report.index(TITLES[0]), 'Track order differs from Spotify'
+        assert report.count(TITLES[0]) == 2, 'The report dropped a duplicate track'
+        for list_id in ids[1:]:
+            update_list(list_id, enabled=True)
+            refresh(list_id)
+        report = report_file.read_text(encoding='utf-8')
+        assert report.count('<strong>Current</strong>') == 3
+        assert f'<td>{albums_for(ARTISTS[1])[0]}</td><td>Fixture Compilation</td><td>Found in Navidrome</td>' in report
+        assert PASSWORD not in report
+        assert list(reports.iterdir()) == [report_file]
+        print('Verified the shared HTML report, pending playlists, newly added artists, and alternate releases.', flush=True)
 
         def verify_monitoring():
             artists = {artist['artistName']: artist for artist in lid('/api/v1/artist')}
@@ -322,13 +358,26 @@ def run_integration(work, archive, from_github):
         refresh(ids[0])
         wait_for(lambda: any('could not refresh' in row['message'] for row in health()), 'Spotify failure in health')
         assert titles_in_playlist() == [TITLES[0], TITLES[0]]
+        report = report_file.read_text(encoding='utf-8')
+        assert '<strong>Stale</strong> · 2/3 found in Navidrome' in report and 'Spotify refresh failed.' in report
+        assert report.count('<strong>Current</strong>') == 2
         (fixtures / 'break-spotify').unlink()
         add_track(1)
         scan_for(1)
         refresh(ids[0])
         assert titles_in_playlist() == [TITLES[1], TITLES[0], TITLES[0]]
         wait_for(lambda: all('Spotify playlists' not in row['message'] for row in health()), 'cleared health warnings')
+        report = report_file.read_text(encoding='utf-8')
+        assert '<strong>Current</strong> · 3/3 found in Navidrome' in report and '<strong>Stale</strong>' not in report
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
+
+        for list_id in ids:
+            update_list(list_id, report_folder='/reports-readonly')
+        previous_report = report_file.read_bytes()
+        refresh(ids[0])
+        assert report_file.read_bytes() == previous_report, 'A failed report write modified the previous report'
+        assert 'Could not write Spotify playlist report to /reports-readonly' in docker('logs', lidarr, capture=True)
+        print('Verified report write failure logging and preservation on a read-only mount.', flush=True)
     except Exception:
         for name in (lidarr, nav, fixture):
             docker('logs', '--tail', '75', name, check=False)

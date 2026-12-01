@@ -39,6 +39,7 @@ Equal("Rock & Roll", SpotifyHtmlSource.ParseTrackAlbum("""
     """));
 
 Equal(song, TrackMatcher.Match(track, [song], .85));
+Equal(song, TrackMatcher.Match(track with { Album = "Other Release" }, [song], .85));
 Equal(null, TrackMatcher.Match(track, [song, song with { Id = "another" }], .85));
 Equal(null, TrackMatcher.Match(track, [song with { Title = "Une chanson (Live)" }], .85));
 Equal(null, TrackMatcher.Match(track, [song with { Duration = 230 }], .85));
@@ -59,6 +60,9 @@ try
     Sequence([new("Élodie"), new("Someone")], Run(MonitorMode.EntireArtist));
     Equal(1, source.PlaylistReads);
     Equal(true, store.Read().Playlists[listId].Health!.NavidromeFailed);
+    var pending = store.Read().Playlists[listId].Destinations["destination"];
+    Equal(null, pending.LastSuccessfulSync);
+    Equal(PlaylistRefreshFailure.Navidrome, pending.RefreshFailure);
     Sequence([new("Élodie"), new("Guest"), new("Someone")], Run(MonitorMode.None, true));
     Equal(1, nav.Creates);
     Equal(0, nav.Replacements);
@@ -66,19 +70,38 @@ try
     Equal("[Spotify] Source", nav.Playlist.Name);
     Equal(true, nav.Playlist.Public);
     Equal(2, store.Read().Playlists[listId].Health!.Available);
+    var firstSuccess = store.Read().Playlists[listId].Destinations["destination"].LastSuccessfulSync!;
+    Equal("First Album", firstSuccess.MatchedAlbums[trackId]);
 
     source.Fail = true;
     Equal(0, Run(MonitorMode.EntireArtist).Length);
     Equal(true, store.Read().Playlists[listId].Health!.SpotifyFailed);
     Equal(3, store.Read().Playlists[listId].Snapshot!.Tracks.Length);
+    var stale = store.Read().Playlists[listId].Destinations["destination"];
+    Equal(PlaylistRefreshFailure.Spotify, stale.RefreshFailure);
+    Equal(firstSuccess.SyncedAt, stale.LastSuccessfulSync!.SyncedAt);
+    Equal(firstSuccess.MatchedAlbums[trackId], stale.LastSuccessfulSync.MatchedAlbums[trackId]);
+    changes.Run([listId], MonitorMode.None, false, "another destination", "owner", "[Spotify] ", true, .85);
+    Equal(null, store.Read().Playlists[listId].Destinations["another destination"].LastSuccessfulSync);
     Equal(0, nav.Replacements);
 
     source.Fail = false;
+    source.Snapshot = fixture with { Tracks = [missing] };
     nav.Song = null;
+    nav.FailMetadata = true;
+    Run(MonitorMode.EntireArtist);
+    var failedUpdate = store.Read().Playlists[listId].Destinations["destination"];
+    Equal(PlaylistRefreshFailure.Navidrome, failedUpdate.RefreshFailure);
+    Equal(firstSuccess.SyncedAt, failedUpdate.LastSuccessfulSync!.SyncedAt);
+    Sequence([trackId, missingId, trackId], failedUpdate.LastSuccessfulSync.Snapshot.Tracks.Select(item => item.Id));
+
+    source.Snapshot = fixture;
+    nav.FailMetadata = false;
     Run(MonitorMode.EntireArtist);
     Equal(0, nav.Replacements);
     Equal(0, store.Read().Playlists[listId].Health!.Available);
     Equal(0, store.Read().Playlists[listId].Destinations["destination"].Matches.Count);
+    Equal(null, store.Read().Playlists[listId].Destinations["destination"].RefreshFailure);
 
     nav.Song = song with { Id = "replacement" };
     nav.Other = new NavSong("added", "Other Song", "Someone", null, null, 180);
@@ -90,10 +113,38 @@ try
     Run(MonitorMode.SpecificAlbum);
     Equal(3, source.AlbumReads);
     Equal(1, nav.Replacements);
+
+    var reportSnapshot = fixture with
+    {
+        Name = "<Chill & Mix>",
+        Tracks = [track with { Title = "<script>alert(1)</script>", Album = "Original single" },
+            missing, missing with { Id = "EEEEEEEEEEEEEEEEEEEEEE", Artists = ["Ambiguous", "Someone"] }, track]
+    };
+    var report = new ReportPlaylist("List & friends", listId, null, new DestinationState
+    {
+        LastSuccessfulSync = firstSuccess with { Snapshot = reportSnapshot }
+    });
+    var artists = PlaylistStatusReport.UniqueArtistNames(["Someone", "Ambiguous", "Ámbiguous"]);
+    PlaylistStatusReport.Write(directory.FullName, [report], artists);
+    var reportPath = Path.Combine(directory.FullName, PlaylistStatusReport.FileName);
+    var html = File.ReadAllText(reportPath);
+    Equal(true, html.Contains("List &amp; friends") && html.Contains("&lt;Chill &amp; Mix&gt;") &&
+        html.Contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !html.Contains("<script>alert(1)</script>"));
+    Equal(true, html.Contains("<td>Original single</td><td>First Album</td>"));
+    Sequence(["found", "missing", "unmatched", "found"], html.Split("<tr data-status=\"").Skip(1).Select(part => part.Split('"')[0]));
+    Throws<IOException>(() => PlaylistStatusReport.Write(directory.FullName, FailingReport(report), artists));
+    Equal(html, File.ReadAllText(reportPath));
+    Equal(0, directory.GetFiles("*.tmp").Length);
 }
 finally { directory.Delete(recursive: true); }
 
-Console.WriteLine("Passed parser, matcher, monitoring, refresh, and recovery checks.");
+Console.WriteLine("Passed parser, matcher, monitoring, refresh, recovery, and playlist report checks.");
+
+static IEnumerable<ReportPlaylist> FailingReport(ReportPlaylist playlist)
+{
+    yield return playlist;
+    throw new IOException("Simulated report write failure.");
+}
 
 static void Equal<T>(T expected, T actual)
 {
@@ -123,17 +174,18 @@ sealed class FakeSpotify(PlaylistSnapshot snapshot) : IPlaylistSource
     public int PlaylistReads { get; private set; }
     public int AlbumReads { get; private set; }
     public bool Fail { get; set; }
+    public PlaylistSnapshot Snapshot { get; set; } = snapshot;
 
     public PlaylistSnapshot ReadPlaylist(string id)
     {
         PlaylistReads++;
-        return Fail ? throw new InvalidDataException("Source unavailable") : snapshot;
+        return Fail ? throw new InvalidDataException("Source unavailable") : Snapshot;
     }
 
     public string? ReadAlbum(string id)
     {
         AlbumReads++;
-        return id == snapshot.Tracks[0].Id ? "First Album" : null;
+        return id == Snapshot.Tracks[0].Id ? "First Album" : null;
     }
 }
 
@@ -143,6 +195,7 @@ sealed class FakeNavidrome : INavidrome
     public NavSong? Song { get; set; }
     public NavSong? Other { get; set; }
     public bool FailAfterCreate { get; set; }
+    public bool FailMetadata { get; set; }
     public int Creates { get; private set; }
     public int Replacements { get; private set; }
 
@@ -171,6 +224,13 @@ sealed class FakeNavidrome : INavidrome
         Playlist = Playlist! with { Entries = songs.Select(id => GetSong(id)!).ToArray() };
     }
 
-    public void UpdateMetadata(string id, string name, string comment, bool isPublic) =>
+    public void UpdateMetadata(string id, string name, string comment, bool isPublic)
+    {
+        if (FailMetadata)
+        {
+            throw new HttpRequestException("Navidrome metadata update failed");
+        }
+
         Playlist = Playlist! with { Name = name, Comment = comment, Public = isPublic };
+    }
 }

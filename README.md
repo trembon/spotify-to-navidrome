@@ -26,6 +26,21 @@ A Lidarr import list that reads public Spotify playlist pages, sends artists or 
 - The embeds sampled returned at most 100 rows. When an embed includes 100 or more rows, the plugin checks the total from the public playlist page. It skips the refresh if the counts disagree or the total is unavailable. Personalized mixes and playlists without a readable logged-out page are outside this release's scope. Spotify's published user guidelines prohibit scraping. [Spotify User Guidelines](https://www.spotify.com/se/legal/user-guidelines/)
 - Preserve `/config/spotify-to-navidrome` with your Lidarr configuration. It contains the plugin's snapshots and Navidrome playlist IDs. The Navidrome password is stored in Lidarr's provider settings. Use HTTPS for connections outside a trusted local network.
 
+## Playlist status report
+
+In **Settings → Import Lists**, set **Report Output Folder** on each Spotify list you want to include. Use an absolute path that Lidarr can write to, such as `/reports` in Docker. A blank field disables export for that list. Lists using the same folder share one `playlist-status.html`, which the plugin refreshes after **Import List Sync** finishes.
+
+This Docker Compose example gives the Lidarr service a dedicated report folder outside its config directory.
+
+```yaml
+volumes:
+  - /srv/web/playlist-status:/reports
+```
+
+Set **Report Output Folder** to `/reports`. Open `/srv/web/playlist-status/playlist-status.html` on the host, or serve the folder through an existing web server. The file contains playlist and track names. Limit web access to the intended viewers.
+
+Filter the report by track or status. **Found in Navidrome** includes confident matches from other albums, singles, or compilations. **Artist in Lidarr · Missing from Navidrome** means the primary artist is in Lidarr and the last successful sync found no confident match for that track. A playlist is **Pending** until a sync succeeds for its current Navidrome destination. A failed refresh displays the last successful results as **Stale**. After upgrading, run **Import List Sync** to populate the report.
+
 ## Build and test
 
 The build uses the pinned LinuxServer image and the .NET 10 SDK. Lidarr's upstream revision for the image is `beafd022d5c7023576f00c7b45756d5d539b7a36`. The integration tests use Docker, Python 3, and OpenSSL. They generate silent audio and run with fresh Lidarr and Navidrome data.

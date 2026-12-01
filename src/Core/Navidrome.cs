@@ -156,7 +156,7 @@ public static partial class TrackMatcher
     private static string VersionKey(string title) => string.Join(' ', VersionSuffix().Matches(title)
         .Select(match => Normalize(match.Groups["tag"].Value)).Distinct().Order(StringComparer.Ordinal));
 
-    private static string Normalize(string? input)
+    internal static string Normalize(string? input)
     {
         if (string.IsNullOrWhiteSpace(input))
         {

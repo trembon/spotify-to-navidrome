@@ -8,6 +8,8 @@ public enum MonitorMode { None, SpecificAlbum, EntireArtist }
 
 public sealed record ImportEntry(string Artist, string? Album = null);
 public sealed record PlaylistHealth(string Name, int? Available, int? Total, bool SpotifyFailed, bool NavidromeFailed, int UnresolvedAlbums);
+public enum PlaylistRefreshFailure { Spotify, Navidrome }
+public sealed record PlaylistSyncResult(PlaylistSnapshot Snapshot, DateTimeOffset SyncedAt, Dictionary<string, string?> MatchedAlbums);
 
 public sealed class ImportListState
 {
@@ -27,6 +29,8 @@ public sealed class DestinationState
     public string? PlaylistId { get; set; }
     public string? PendingName { get; set; }
     public Dictionary<string, string> Matches { get; set; } = new(StringComparer.Ordinal);
+    public PlaylistSyncResult? LastSuccessfulSync { get; set; }
+    public PlaylistRefreshFailure? RefreshFailure { get; set; }
 }
 
 public sealed class SnapshotStore(string directory, int listId)
@@ -84,6 +88,12 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
                 state.Playlists.Add(id, playlist);
             }
 
+            if (!playlist.Destinations.TryGetValue(destinationKey, out var destination))
+            {
+                destination = new DestinationState();
+                playlist.Destinations.Add(destinationKey, destination);
+            }
+
             PlaylistSnapshot snapshot;
             try
             {
@@ -94,6 +104,7 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
                 report($"Could not read Spotify playlist {id} ({ex.GetType().Name}).");
                 var previous = playlist.Health ?? new PlaylistHealth(playlist.Snapshot?.Name ?? id, null, null, false, false, 0);
                 playlist.Health = previous with { SpotifyFailed = true };
+                destination.RefreshFailure = PlaylistRefreshFailure.Spotify;
                 store.Write(state);
                 continue;
             }
@@ -145,21 +156,19 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
 
             playlist.Health = new PlaylistHealth(snapshot.Name, null, snapshot.Tracks.Length, false, false, unresolved);
             store.Write(state);
-            if (!playlist.Destinations.TryGetValue(destinationKey, out var destination))
-            {
-                destination = new DestinationState();
-                playlist.Destinations.Add(destinationKey, destination);
-            }
 
             try
             {
-                var matched = Synchronize(snapshot, destination, owner, prefix, isPublic, threshold, () => store.Write(state));
-                playlist.Health = playlist.Health with { Available = matched };
+                var result = Synchronize(snapshot, destination, owner, prefix, isPublic, threshold, () => store.Write(state));
+                destination.LastSuccessfulSync = result;
+                destination.RefreshFailure = null;
+                playlist.Health = playlist.Health with { Available = snapshot.Tracks.Count(track => result.MatchedAlbums.ContainsKey(track.Id)) };
             }
             catch (Exception ex) when (IsSourceFailure(ex))
             {
                 report($"Could not sync Spotify playlist {id} to Navidrome ({ex.GetType().Name}).");
                 playlist.Health = playlist.Health with { NavidromeFailed = true };
+                destination.RefreshFailure = PlaylistRefreshFailure.Navidrome;
             }
 
             store.Write(state);
@@ -168,31 +177,30 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
         return entries.DistinctBy(entry => (entry.Artist.ToUpperInvariant(), entry.Album?.ToUpperInvariant())).ToArray();
     }
 
-    private int Synchronize(PlaylistSnapshot snapshot, DestinationState destination, string owner, string prefix, bool isPublic,
+    private PlaylistSyncResult Synchronize(PlaylistSnapshot snapshot, DestinationState destination, string owner, string prefix, bool isPublic,
         double threshold, Action save)
     {
-        var matches = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var matches = new Dictionary<string, NavSong?>(StringComparer.Ordinal);
         var songs = new List<string>();
         foreach (var track in snapshot.Tracks)
         {
-            if (!matches.TryGetValue(track.Id, out var id))
+            if (!matches.TryGetValue(track.Id, out var song))
             {
                 var cachedId = destination.Matches.GetValueOrDefault(track.Id);
                 var cached = cachedId is null ? null : navidrome.GetSong(cachedId);
-                var song = cached is null ? null : TrackMatcher.Match(track, [cached], threshold);
+                song = cached is null ? null : TrackMatcher.Match(track, [cached], threshold);
                 song ??= TrackMatcher.Match(track, navidrome.Search(TrackMatcher.Query(track)), threshold);
-                id = song?.Id;
-                matches.Add(track.Id, id);
+                matches.Add(track.Id, song);
             }
 
-            if (id is not null)
+            if (song is not null)
             {
-                songs.Add(id);
+                songs.Add(song.Id);
             }
         }
 
-        destination.Matches = matches.Where(match => match.Value is not null)
-            .ToDictionary(match => match.Key, match => match.Value!, StringComparer.Ordinal);
+        var accepted = matches.Where(match => match.Value is not null).ToArray();
+        destination.Matches = accepted.ToDictionary(match => match.Key, match => match.Value!.Id, StringComparer.Ordinal);
         var existing = destination.PlaylistId is { } knownId ? navidrome.GetPlaylist(knownId) : null;
         if (existing is null && destination.PendingName is { } pending)
         {
@@ -227,14 +235,16 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
             }
         }
 
-        var comment = $"{SpotifyHtmlSource.PlaylistUrl(snapshot.Id)} · {songs.Count}/{snapshot.Tracks.Length} tracks available · last sync {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC";
+        var syncedAt = DateTimeOffset.UtcNow;
+        var comment = $"{SpotifyHtmlSource.PlaylistUrl(snapshot.Id)} · {songs.Count}/{snapshot.Tracks.Length} tracks available · last sync {syncedAt:yyyy-MM-dd HH:mm} UTC";
         if (songs.Count == 0 && existing?.Entries is { Length: > 0 })
         {
             comment += " · Previous tracks retained";
         }
 
         navidrome.UpdateMetadata(destination.PlaylistId!, prefix + snapshot.Name, comment, isPublic);
-        return songs.Count;
+        return new PlaylistSyncResult(snapshot, syncedAt,
+            accepted.ToDictionary(match => match.Key, match => match.Value!.Album, StringComparer.Ordinal));
     }
 
     public static bool IsSourceFailure(Exception ex) => ex is IOException or InvalidDataException or HttpRequestException or JsonException or
