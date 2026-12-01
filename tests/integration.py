@@ -172,7 +172,8 @@ def run_integration(work, archive, from_github):
     network = 'spotify-navidrome-test-' + suffix
     lidarr, nav, fixture = (network + '-' + service for service in ('lidarr', 'navidrome', 'fixture'))
     lidarr_config, library, media, fixtures, reports = (work / name for name in ('lidarr', 'library', 'media', 'fixtures', 'reports'))
-    for directory in (lidarr_config, library, media, fixtures, reports):
+    read_only_reports = work / 'read-only-reports'
+    for directory in (lidarr_config, library, media, fixtures, reports, read_only_reports):
         directory.mkdir()
     shutil.copyfile(__file__, fixtures / 'integration.py')
     openssl_config = fixtures / 'openssl.cnf'
@@ -201,8 +202,8 @@ def run_integration(work, archive, from_github):
                '-e', 'ND_SCANNER_SCHEDULE=0', '-e', 'ND_ENABLEINSIGHTSCOLLECTOR=false', *mount(media, '/music'), NAVIDROME, capture=True)
         ownership = ['-e', f'PUID={os.getuid()}', '-e', f'PGID={os.getgid()}'] if hasattr(os, 'getuid') else []
         docker('run', '-d', '--name', lidarr, '--network', network, '-p', '127.0.0.1::8686', *ownership,
-               *mount(lidarr_config, '/config'), *mount(library, '/music'), *mount(fixtures, '/test-certs'),
-               *mount(reports, '/reports'), '--mount', f'type=bind,src={reports},dst=/reports-readonly,readonly', LIDARR, capture=True)
+               *mount(lidarr_config, '/config'), *mount(library, '/music'), *mount(fixtures, '/test-certs'), *mount(reports, '/reports'),
+               '--mount', f'type=bind,src={read_only_reports},dst=/reports-readonly,readonly', LIDARR, capture=True)
 
         lid = functools.partial(api, server_url(lidarr, 8686), {'X-Api-Key': key})
         nav_url = server_url(nav, 4533)
@@ -404,12 +405,15 @@ def run_integration(work, archive, from_github):
         assert '<strong>Current</strong> · 4/4 found in Navidrome' in report and '<strong>Stale</strong>' not in report
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
 
-        for list_id in ids:
-            update_list(list_id, report_folder='/reports-readonly')
+        # Background syncs can still replace the writable report while the settings change.
+        protected_report = read_only_reports / report_file.name
         previous_report = report_file.read_bytes()
+        protected_report.write_bytes(previous_report)
+        update_list(ids[0], report_folder='/reports-readonly')
         refresh(ids[0])
-        assert report_file.read_bytes() == previous_report, 'A failed report write modified the previous report'
-        assert 'Could not write Spotify playlist report to /reports-readonly' in docker('logs', lidarr, capture=True)
+        wait_for(lambda: 'Could not write Spotify playlist report to /reports-readonly' in docker('logs', lidarr, capture=True),
+                 'read-only report write warning')
+        assert protected_report.read_bytes() == previous_report, 'A failed report write modified the previous report'
         print('Verified report write failure logging and preservation on a read-only mount.', flush=True)
     except Exception:
         for name in (lidarr, nav, fixture):
