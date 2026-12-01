@@ -28,11 +28,11 @@ PYTHON = ('docker.io/library/python:3.12-alpine'
 REPOSITORY = 'https://github.com/trembon/spotify-to-navidrome'
 PASSWORD = 'disposable-integration-test'
 ARTISTS = ['Fixture North', 'Fixture South', 'Fixture East']
-TITLES = ['Paper Harbor', 'Quiet Horizon', 'Open Trail', 'Blue Bridge']
+TITLES = ['Paper Harbor', 'Quiet Horizon', 'Open Trail', 'Blue Bridge', 'Hidden Coast']
 LISTS = ['A' * 22, 'B' * 22, 'C' * 22]
 PLUGIN_FILES = {'Lidarr.Plugin.SpotifyNavidrome.dll', 'Lidarr.Plugin.SpotifyNavidrome.deps.json'}
-TRACKS = ['D' * 22, 'E' * 22, 'F' * 22, 'G' * 22]
-ARTIST_FOR_TRACK = [0, 0, 1, 2]
+TRACKS = ['D' * 22, 'E' * 22, 'F' * 22, 'G' * 22, 'I' * 22]
+ARTIST_FOR_TRACK = [0, 0, 1, 2, 0]
 
 
 def mbid(name):
@@ -50,16 +50,26 @@ def artist_resource(artist, include_albums=False):
     return resource
 
 
+def release_resource(artist, name, titles):
+    tracks = [dict(trackName=title, id=mbid(name + title), oldIds=[], artistId=mbid(artist),
+                   mediumNumber=1, trackNumber=str(number), trackPosition=number,
+                   durationMs=12000, recordingId=mbid(title + ' recording'), oldRecordingIds=[])
+              for number, title in enumerate(titles, 1)]
+    return dict(id=mbid(name), title=name, status='Official', country=[], label=[], oldIds=[], tracks=tracks,
+                media=[dict(name='', position=1, format='Digital Media')])
+
+
 def album_resource(artist, album, include_release=False):
     data = dict(id=mbid(album), title=album, artistId=mbid(artist), type='Album', secondaryTypes=[],
                 releaseStatuses=['Official'], releaseDate='2020-01-01T00:00:00Z', oldIds=[], images=[], links=[], genres=[])
     if include_release:
         data['artists'] = [artist_resource(artist)]
-        data['releases'] = [dict(id=mbid(album + ' release'), title=album, status='Official', country=[], label=[], oldIds=[],
-                                 media=[dict(name='', position=1, format='Digital Media')], tracks=[
-                                     dict(trackName=album + ' Track', id=mbid(album + ' track'), oldIds=[],
-                                          artistId=mbid(artist), mediumNumber=1, trackNumber='1', trackPosition=1,
-                                          durationMs=12000, recordingId=mbid(album + ' recording'), oldRecordingIds=[])])]
+        titles = [album + ' Track']
+        if artist == ARTISTS[0] and album == albums_for(artist)[0]:
+            data['releases'] = [release_resource(artist, album, [*titles, TITLES[0]]),
+                                release_resource(artist, album + ' Alternate', [TITLES[4]])]
+        else:
+            data['releases'] = [release_resource(artist, album, titles)]
     return data
 
 
@@ -83,7 +93,7 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
             index = LISTS.index(item)
             rows = [dict(uri=f'spotify:track:{TRACKS[i]}', title=TITLES[i],
                          subtitle=ARTISTS[ARTIST_FOR_TRACK[i]], duration=12000)
-                    for i in [[1, 0, 0], [2], [3]][index]]
+                    for i in [[1, 4, 0, 0], [2], [3]][index]]
             entity = dict(uri=f'spotify:playlist:{item}', title=f'Fixture {index}', trackList=rows)
             payload = dict(props=dict(pageProps=dict(state=dict(data=dict(entity=entity)))))
             self.respond(f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(payload)}</script>')
@@ -259,11 +269,13 @@ def run_integration(work, archive, from_github):
                    '-i', 'anullsrc=r=8000:cl=mono', '-t', '12', '-metadata', f'title={TITLES[index]}',
                    '-metadata', f'artist={artist}', '-metadata', f'album={album}', f'/music/{index}.flac')
 
-        def scan_for(index):
+        def scan_for(*indices):
             subsonic('startScan', 'admin')
-            wait_for(lambda: any(song['title'] == TITLES[index] for song in
-                                 subsonic('search3', query=TITLES[index]).get('searchResult3', {}).get('song', [])),
-                     'indexed Navidrome fixture ' + TITLES[index])
+            for index in indices:
+                title = TITLES[index]
+                wait_for(lambda: any(song['title'] == title for song in
+                                     subsonic('search3', query=title).get('searchResult3', {}).get('song', [])),
+                         'indexed Navidrome fixture ' + title)
 
         for index in (0, 2, 3):
             add_track(index)
@@ -308,10 +320,10 @@ def run_integration(work, archive, from_github):
         update_list(ids[0], enabled=True)
         refresh(ids[0])
         report = report_file.read_text(encoding='utf-8')
-        assert '<strong>Current</strong> · 2/3 found in Navidrome' in report
+        assert '<strong>Current</strong> · 2/4 found in Navidrome' in report
         assert report.count('<strong>Pending</strong>') == 2
         assert report.count('<tr data-status="found">') == 2
-        assert report.count('<tr data-status="missing">') == 1
+        assert report.count('<details class="playlist"><summary>') == 3
         assert report.index(TITLES[1]) < report.index(TITLES[0]), 'Track order differs from Spotify'
         assert report.count(TITLES[0]) == 2, 'The report dropped a duplicate track'
         for list_id in ids[1:]:
@@ -339,17 +351,37 @@ def run_integration(work, archive, from_github):
         wait_for(verify_monitoring, 'all three Lidarr monitor modes')
         print('Verified artist and album monitoring in all three modes.', flush=True)
 
+        def alternate_release_tracks():
+            album = next(album for album in lid('/api/v1/album') if album['title'] == albums_for(ARTISTS[0])[0])
+            release = next((release for release in album['releases']
+                            if release['foreignReleaseId'] == mbid(album['title'] + ' Alternate')), None)
+            if release is None:
+                return None
+            assert not release['monitored'], release
+            return lid(f'/api/v1/track?albumReleaseId={release["id"]}')
+
+        alternate_tracks = wait_for(alternate_release_tracks, 'Lidarr alternate release track metadata')
+        assert [(track['title'], track['trackFileId']) for track in alternate_tracks] == [(TITLES[4], 0)], alternate_tracks
+        north = next(artist for artist in lid('/api/v1/artist') if artist['artistName'] == ARTISTS[0])
+        assert all(track['title'] not in (TITLES[1], TITLES[4])
+                   for track in lid(f'/api/v1/track?artistId={north["id"]}'))
+        refresh(ids[0])
+        report = report_file.read_text(encoding='utf-8')
+        assert f'<tr data-status="missing-lidarr"><td>1</td><th scope="row">{TITLES[1]}</th>' in report
+        assert f'<tr data-status="missing"><td>2</td><th scope="row">{TITLES[4]}</th>' in report
+        print('Verified Lidarr catalog absence and an alternate-release track with no imported file.', flush=True)
+
         playlist = next(item for item in subsonic('getPlaylists', 'viewer')['playlists']['playlist']
                         if item['name'] == '[Spotify] Fixture 0')
         playlist_id = playlist['id']
-        assert playlist['public'] and '2/3' in playlist['comment'], playlist
+        assert playlist['public'] and '2/4' in playlist['comment'], playlist
 
         def titles_in_playlist():
             return [song['title'] for song in subsonic('getPlaylist', 'viewer', id=playlist_id)['playlist']['entry']]
 
         assert titles_in_playlist() == [TITLES[0], TITLES[0]]
         health = lambda: lid('/api/v1/health')
-        wait_for(lambda: any('1 missing from Navidrome' in row['message'] for row in health()), 'missing-track warning')
+        wait_for(lambda: any('2 missing from Navidrome' in row['message'] for row in health()), 'missing-track warning')
         refresh(ids[0])
         assert titles_in_playlist() == [TITLES[0], TITLES[0]]
         assert len(subsonic('getPlaylists')['playlists']['playlist']) == 3
@@ -359,16 +391,17 @@ def run_integration(work, archive, from_github):
         wait_for(lambda: any('could not refresh' in row['message'] for row in health()), 'Spotify failure in health')
         assert titles_in_playlist() == [TITLES[0], TITLES[0]]
         report = report_file.read_text(encoding='utf-8')
-        assert '<strong>Stale</strong> · 2/3 found in Navidrome' in report and 'Spotify refresh failed.' in report
+        assert '<strong>Stale</strong> · 2/4 found in Navidrome' in report and 'Spotify refresh failed.' in report
         assert report.count('<strong>Current</strong>') == 2
         (fixtures / 'break-spotify').unlink()
         add_track(1)
-        scan_for(1)
+        add_track(4)
+        scan_for(1, 4)
         refresh(ids[0])
-        assert titles_in_playlist() == [TITLES[1], TITLES[0], TITLES[0]]
+        assert titles_in_playlist() == [TITLES[1], TITLES[4], TITLES[0], TITLES[0]]
         wait_for(lambda: all('Spotify playlists' not in row['message'] for row in health()), 'cleared health warnings')
         report = report_file.read_text(encoding='utf-8')
-        assert '<strong>Current</strong> · 3/3 found in Navidrome' in report and '<strong>Stale</strong>' not in report
+        assert '<strong>Current</strong> · 4/4 found in Navidrome' in report and '<strong>Stale</strong>' not in report
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
 
         for list_id in ids:

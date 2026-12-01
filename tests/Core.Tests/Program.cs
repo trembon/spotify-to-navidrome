@@ -118,23 +118,49 @@ try
     {
         Name = "<Chill & Mix>",
         Tracks = [track with { Title = "<script>alert(1)</script>", Album = "Original single" },
-            missing, missing with { Id = "EEEEEEEEEEEEEEEEEEEEEE", Artists = ["Ambiguous", "Someone"] }, track]
+            missing with { Title = "Óther Song (feat. Guest) - 2011 Remaster" },
+            missing with { Id = "DDDDDDDDDDDDDDDDDDDDDD", Title = "Other Song (Live)" },
+            missing with { Id = "EEEEEEEEEEEEEEEEEEEEEE", Artists = ["Ambiguous", "Someone"] },
+            missing with { Id = "FFFFFFFFFFFFFFFFFFFFFF", DurationMs = 180001 },
+            missing with { Id = "GGGGGGGGGGGGGGGGGGGGGG", Title = "Unknown Length" },
+            missing with { Id = "HHHHHHHHHHHHHHHHHHHHHH", Artists = ["Unknown", "Someone"] },
+            missing with { Id = "IIIIIIIIIIIIIIIIIIIIII", Artists = ["Empty Catalog"] }, track]
     };
     var report = new ReportPlaylist("List & friends", listId, null, new DestinationState
     {
         LastSuccessfulSync = firstSuccess with { Snapshot = reportSnapshot }
     });
-    var artists = PlaylistStatusReport.UniqueArtistNames(["Someone", "Ambiguous", "Ámbiguous"]);
-    PlaylistStatusReport.Write(directory.FullName, [report], artists);
+    var artists = PlaylistStatusReport.UniqueArtists(["Someone", "Ambiguous", "Ámbiguous", "Empty Catalog"], name => name);
+    var catalog = artists.ToDictionary(artist => artist.Key, artist => artist.Value == "Someone"
+        ? new LidarrCatalogTrack[] { new("Other Song", 170000), new("Unknown Length", 0) }
+        : []);
+    PlaylistStatusReport.Write(directory.FullName, [report], catalog);
     var reportPath = Path.Combine(directory.FullName, PlaylistStatusReport.FileName);
     var html = File.ReadAllText(reportPath);
     Equal(true, html.Contains("List &amp; friends") && html.Contains("&lt;Chill &amp; Mix&gt;") &&
         html.Contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !html.Contains("<script>alert(1)</script>"));
     Equal(true, html.Contains("<td>Original single</td><td>First Album</td>"));
-    Sequence(["found", "missing", "unmatched", "found"], html.Split("<tr data-status=\"").Skip(1).Select(part => part.Split('"')[0]));
-    Throws<IOException>(() => PlaylistStatusReport.Write(directory.FullName, FailingReport(report), artists));
+    Equal(true, html.Contains("<details class=\"playlist\" open><summary>") && html.Contains("</summary><p class=\"spotify-link\">"));
+    Equal(true, html.Contains("<option value=\"missing-lidarr\">Artist in Lidarr · Track missing from Lidarr</option>"));
+    Sequence(["found", "missing", "missing-lidarr", "unmatched", "missing-lidarr", "missing", "unmatched", "missing-lidarr", "found"],
+        html.Split("<tr data-status=\"").Skip(1).Select(part => part.Split('"')[0]));
+    Throws<IOException>(() => PlaylistStatusReport.Write(directory.FullName, FailingReport(report), catalog));
     Equal(html, File.ReadAllText(reportPath));
     Equal(0, directory.GetFiles("*.tmp").Length);
+
+    var pendingReport = new ReportPlaylist("Pending list", listId, new PlaylistState { Snapshot = fixture }, null);
+    var staleReport = report with { Destination = new DestinationState
+    {
+        RefreshFailure = PlaylistRefreshFailure.Spotify,
+        LastSuccessfulSync = report.Destination!.LastSuccessfulSync
+    } };
+    PlaylistStatusReport.Write(directory.FullName, [staleReport, pendingReport], catalog);
+    var multiple = File.ReadAllText(reportPath);
+    Equal(2, multiple.Split("<details class=\"playlist\"><summary>").Length - 1);
+    Equal(false, multiple.Contains("<details class=\"playlist\" open>"));
+    Equal(true, multiple.Contains("<strong>Stale</strong> · 2/9 found in Navidrome") && multiple.Contains("Spotify refresh failed."));
+    Equal(true, multiple.Contains("<strong>Pending</strong> · Waiting for a successful sync · 3 tracks"));
+    Equal(3, multiple.Split("<tr data-status=\"pending\">").Length - 1);
 }
 finally { directory.Delete(recursive: true); }
 

@@ -1,12 +1,15 @@
+using System.Data.Common;
 using NLog;
 using NzbDrone.Common.EnvironmentInfo;
+using NzbDrone.Core.Datastore;
 using NzbDrone.Core.ImportLists;
 using NzbDrone.Core.Messaging.Events;
 using NzbDrone.Core.Music;
 
 namespace SpotifyNavidrome.Lidarr;
 
-public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderInfo folders, IArtistService artists, Logger logger)
+public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderInfo folders, IArtistService artists,
+    IMainDatabase database, Logger logger)
     : IHandle<ImportListSyncCompleteEvent>
 {
     private static readonly object WriteLock = new();
@@ -66,18 +69,42 @@ public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderIn
             return;
         }
 
-        var artistNames = PlaylistStatusReport.UniqueArtistNames(artists.GetAllArtists().Select(artist => artist.Name));
+        var uniqueArtists = PlaylistStatusReport.UniqueArtists(artists.GetAllArtists(), artist => artist.Name);
         foreach (var (directory, group) in groups)
         {
             try
             {
-                PlaylistStatusReport.Write(directory, group.OrderBy(list => list.Id).SelectMany(ReadPlaylists), artistNames);
+                var playlists = group.OrderBy(list => list.Id).SelectMany(ReadPlaylists).ToArray();
+                PlaylistStatusReport.Write(directory, playlists, ReadCatalog(playlists, uniqueArtists));
             }
-            catch (Exception ex) when (PlaylistRefresh.IsSourceFailure(ex) || ex is UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            catch (Exception ex) when (PlaylistRefresh.IsSourceFailure(ex) || ex is DbException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
                 logger.Warn(ex, "Could not write Spotify playlist report to {0}.", directory);
             }
         }
+    }
+
+    private Dictionary<string, LidarrCatalogTrack[]> ReadCatalog(ReportPlaylist[] playlists,
+        IReadOnlyDictionary<string, Artist> uniqueArtists)
+    {
+        var artistNames = playlists.Select(playlist => playlist.Destination?.LastSuccessfulSync)
+            .OfType<PlaylistSyncResult>()
+            .SelectMany(sync => sync.Snapshot.Tracks.Where(track => !sync.MatchedAlbums.ContainsKey(track.Id)))
+            .Select(track => TrackMatcher.Normalize(track.Artists[0]))
+            .Distinct(StringComparer.Ordinal)
+            .Where(uniqueArtists.ContainsKey)
+            .ToArray();
+        var artistIds = artistNames.Select(name => uniqueArtists[name].ArtistMetadataId).Distinct();
+
+        // Lidarr's artist-track service filters by selected release. A catalog entry can be on any stored release.
+        var tracks = artistIds.Chunk(500).SelectMany(batch => database.Query<Track>(new SqlBuilder(database.DatabaseType)
+                .Join<Track, AlbumRelease>((track, release) => track.AlbumReleaseId == release.Id)
+                .Join<AlbumRelease, Album>((release, album) => release.AlbumId == album.Id)
+                .Where<Track>(track => batch.Contains(track.ArtistMetadataId))))
+            .ToLookup(track => track.ArtistMetadataId, track => new LidarrCatalogTrack(track.Title, track.Duration));
+
+        return artistNames.ToDictionary(name => name, name => tracks[uniqueArtists[name].ArtistMetadataId].ToArray(),
+            StringComparer.Ordinal);
     }
 
     private IEnumerable<ReportPlaylist> ReadPlaylists(ImportListDefinition list)

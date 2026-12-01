@@ -5,13 +5,16 @@ using System.Text;
 namespace SpotifyNavidrome;
 
 public sealed record ReportPlaylist(string ListName, string PlaylistId, PlaylistState? State, DestinationState? Destination);
+public sealed record LidarrCatalogTrack(string? Title, int DurationMs);
 
 public static class PlaylistStatusReport
 {
     public const string FileName = "playlist-status.html";
 
-    public static void Write(string directory, IEnumerable<ReportPlaylist> playlists, IReadOnlySet<string> uniqueArtistNames)
+    public static void Write(string directory, IEnumerable<ReportPlaylist> playlists,
+        IReadOnlyDictionary<string, LidarrCatalogTrack[]> catalog)
     {
+        var reportPlaylists = playlists as IReadOnlyCollection<ReportPlaylist> ?? playlists.ToArray();
         Directory.CreateDirectory(directory);
         var temporary = Path.Combine(directory, $".playlist-status.{Guid.NewGuid():N}.tmp");
         try
@@ -20,9 +23,9 @@ public static class PlaylistStatusReport
             using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
             {
                 writer.Write(Header);
-                foreach (var playlist in playlists)
+                foreach (var playlist in reportPlaylists)
                 {
-                    WritePlaylist(writer, playlist, uniqueArtistNames);
+                    WritePlaylist(writer, playlist, catalog, reportPlaylists.Count == 1);
                 }
 
                 writer.Write(Footer);
@@ -36,14 +39,13 @@ public static class PlaylistStatusReport
         }
     }
 
-    public static HashSet<string> UniqueArtistNames(IEnumerable<string> names) => names.Select(TrackMatcher.Normalize)
-        .Where(name => name.Length > 0)
-        .GroupBy(name => name, StringComparer.Ordinal)
-        .Where(group => group.Count() == 1)
-        .Select(group => group.Key)
-        .ToHashSet(StringComparer.Ordinal);
+    public static Dictionary<string, T> UniqueArtists<T>(IEnumerable<T> artists, Func<T, string> artistName) =>
+        artists.GroupBy(artist => TrackMatcher.Normalize(artistName(artist)), StringComparer.Ordinal)
+            .Where(group => group.Key.Length > 0 && group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal);
 
-    private static void WritePlaylist(TextWriter writer, ReportPlaylist playlist, IReadOnlySet<string> uniqueArtistNames)
+    private static void WritePlaylist(TextWriter writer, ReportPlaylist playlist,
+        IReadOnlyDictionary<string, LidarrCatalogTrack[]> catalog, bool expanded)
     {
         var destination = playlist.Destination;
         var success = destination?.LastSuccessfulSync;
@@ -57,8 +59,9 @@ public static class PlaylistStatusReport
         var state = success is null ? "Pending" : failure.Length > 0 ? "Stale" : "Current";
         var name = Html(snapshot?.Name ?? playlist.PlaylistId);
         var url = Html(SpotifyHtmlSource.PlaylistUrl(playlist.PlaylistId));
-        writer.Write($"<section><p class=\"list-name\">{Html(playlist.ListName)}</p><h2><a href=\"{url}\">{name}</a></h2>");
-        writer.Write($"<p class=\"summary\"><strong>{state}</strong>");
+        writer.Write(expanded ? "<details class=\"playlist\" open>" : "<details class=\"playlist\">");
+        writer.Write($"<summary><span class=\"playlist-summary\"><span class=\"playlist-name\">{name}</span>" +
+            $"<span class=\"list-name\">{Html(playlist.ListName)}</span><span class=\"sync-status\"><strong>{state}</strong>");
         if (success is not null)
         {
             var found = success.Snapshot.Tracks.Count(track => success.MatchedAlbums.ContainsKey(track.Id));
@@ -68,9 +71,14 @@ public static class PlaylistStatusReport
         else
         {
             writer.Write(" · Waiting for a successful sync");
+            if (snapshot is not null)
+            {
+                writer.Write($" · {snapshot.Tracks.Length} tracks");
+            }
         }
 
-        writer.Write($". {failure}</p>");
+        writer.Write($". {failure}</span></span></summary>" +
+            $"<p class=\"spotify-link\"><a href=\"{url}\" aria-label=\"Open {name} in Spotify\">Open in Spotify</a></p>");
         if (snapshot is not null)
         {
             writer.Write("<div class=\"table\"><table aria-label=\"" + name + " tracks\">" +
@@ -82,11 +90,12 @@ public static class PlaylistStatusReport
                 string? navidromeAlbum = null;
                 var status = success is null ? "pending"
                     : success.MatchedAlbums.TryGetValue(track.Id, out navidromeAlbum) ? "found"
-                    : uniqueArtistNames.Contains(TrackMatcher.Normalize(track.Artists[0])) ? "missing" : "unmatched";
+                    : LidarrStatus(track, catalog);
                 var label = status switch
                 {
                     "found" => "Found in Navidrome",
                     "missing" => "Artist in Lidarr · Missing from Navidrome",
+                    "missing-lidarr" => "Artist in Lidarr · Track missing from Lidarr",
                     "unmatched" => "No match",
                     _ => "Pending"
                 };
@@ -98,7 +107,19 @@ public static class PlaylistStatusReport
             writer.Write("</tbody></table></div>");
         }
 
-        writer.WriteLine("</section>");
+        writer.WriteLine("</details>");
+    }
+
+    private static string LidarrStatus(SpotifyTrack track, IReadOnlyDictionary<string, LidarrCatalogTrack[]> catalog)
+    {
+        if (!catalog.TryGetValue(TrackMatcher.Normalize(track.Artists[0]), out var tracks))
+        {
+            return "unmatched";
+        }
+
+        return tracks.Any(candidate => TrackMatcher.HasMatchingTitle(track.Title, candidate.Title) &&
+            TrackMatcher.DurationDifferenceMs(track.DurationMs, candidate.DurationMs) is not > TrackMatcher.MaximumDurationDifferenceMs)
+            ? "missing" : "missing-lidarr";
     }
 
     private static string Html(string value) => WebUtility.HtmlEncode(value);
@@ -113,9 +134,14 @@ public static class PlaylistStatusReport
         <style>
           :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
           body { max-width: 76rem; margin: auto; padding: 1.5rem; }
-          section { margin-block: 2rem; }
-          h1, h2, p { margin-block: 0 .4rem; }
-          .list-name, .summary { color: GrayText; }
+          h1 { margin-block: 0 .4rem; }
+          .playlist { border-bottom: 1px solid GrayText; }
+          summary { cursor: pointer; padding-block: .75rem; }
+          .playlist-summary { display: inline-block; max-width: calc(100% - 1.5rem); vertical-align: top; overflow-wrap: anywhere; }
+          .playlist-summary > span { display: block; }
+          .playlist-name { font-size: 1.25rem; font-weight: bold; }
+          .list-name, .sync-status { color: GrayText; }
+          .spotify-link { margin-block: 0 .5rem; }
           .filters { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; margin-block: 1rem; }
           input, select { font: inherit; max-width: 100%; }
           .table { overflow-x: auto; }
@@ -133,6 +159,7 @@ public static class PlaylistStatusReport
             <option value="">All statuses</option>
             <option value="found">Found in Navidrome</option>
             <option value="missing">Artist in Lidarr · Missing from Navidrome</option>
+            <option value="missing-lidarr">Artist in Lidarr · Track missing from Lidarr</option>
             <option value="unmatched">No match</option>
             <option value="pending">Pending</option>
           </select></label>
@@ -146,20 +173,42 @@ public static class PlaylistStatusReport
           const search = document.getElementById('search');
           const statusFilter = document.getElementById('status');
           const count = document.getElementById('count');
-          const rows = [...document.querySelectorAll('tr[data-status]')];
+          const playlists = [...document.querySelectorAll('details.playlist')].map(element => ({
+            element,
+            rows: [...element.querySelectorAll('tr[data-status]')],
+            wasOpen: element.open
+          }));
+          const total = playlists.reduce((sum, playlist) => sum + playlist.rows.length, 0);
+          let wasFiltering = false;
           function filterTracks() {
             const query = search.value.trim().toLocaleLowerCase();
-            let visible = 0;
-            for (const row of rows) {
-              row.hidden = (statusFilter.value !== '' && row.dataset.status !== statusFilter.value) ||
-                !row.textContent.toLocaleLowerCase().includes(query);
-              if (!row.hidden) visible++;
+            const status = statusFilter.value;
+            const filtering = query !== '' || status !== '';
+            let matches = 0;
+            for (const playlist of playlists) {
+              if (filtering && !wasFiltering) playlist.wasOpen = playlist.element.open;
+
+              let playlistMatches = 0;
+              for (const row of playlist.rows) {
+                row.hidden = (status !== '' && row.dataset.status !== status) ||
+                  (query !== '' && !row.textContent.toLocaleLowerCase().includes(query));
+                if (!row.hidden) playlistMatches++;
+              }
+
+              playlist.element.hidden = filtering && playlistMatches === 0;
+              if (filtering) {
+                playlist.element.open = playlistMatches > 0;
+              } else if (wasFiltering) {
+                playlist.element.open = playlist.wasOpen;
+              }
+              matches += playlistMatches;
             }
-            count.textContent = `${visible} of ${rows.length} tracks shown`;
+            count.textContent = filtering ? `${matches} of ${total} tracks match` : `${total} ${total === 1 ? 'track' : 'tracks'}`;
+            wasFiltering = filtering;
           }
           search.addEventListener('input', filterTracks);
           statusFilter.addEventListener('change', filterTracks);
-          document.getElementById('filters').hidden = rows.length === 0;
+          document.getElementById('filters').hidden = total === 0;
           filterTracks();
         </script>
         </body>

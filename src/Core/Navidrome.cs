@@ -116,6 +116,8 @@ public sealed class SubsonicClient(HttpClient http, Uri baseUri, string user, st
 
 public static partial class TrackMatcher
 {
+    internal const int MaximumDurationDifferenceMs = 10000;
+
     public static NavSong? Match(SpotifyTrack track, IEnumerable<NavSong> candidates, double threshold)
     {
         var ranked = candidates.Where(song => !string.IsNullOrWhiteSpace(song.Id)).DistinctBy(song => song.Id)
@@ -128,30 +130,36 @@ public static partial class TrackMatcher
 
     private static double Score(SpotifyTrack track, NavSong song)
     {
-        if (string.IsNullOrWhiteSpace(song.Title) || VersionKey(track.Title) != VersionKey(song.Title) ||
+        if (!HasMatchingTitle(track.Title, song.Title) ||
             !track.Artists.Any(artist => Normalize(artist) == Normalize(song.Artist) || Normalize(artist) == Normalize(song.AlbumArtist)))
         {
             return -1;
         }
 
-        var sourceTitle = Normalize(Decorations().Replace(track.Title, ""));
-        var candidateTitle = Normalize(Decorations().Replace(song.Title, ""));
-        if (sourceTitle.Length == 0 || sourceTitle != candidateTitle)
-        {
-            return -1;
-        }
-
-        var durationMs = Math.Abs((long)track.DurationMs - song.Duration * 1000L);
-        var durationsKnown = track.DurationMs > 0 && song.Duration > 0;
-        if (durationsKnown && durationMs > 10000)
+        var durationDifference = DurationDifferenceMs(track.DurationMs, song.Duration * 1000L);
+        if (durationDifference is > MaximumDurationDifferenceMs)
         {
             return -1;
         }
 
         var album = Normalize(track.Album);
-        return 0.85 + (durationsKnown && durationMs <= 3000 ? 0.10 : 0) +
+        return 0.85 + (durationDifference is <= 3000 ? 0.10 : 0) +
             (album.Length > 0 && album == Normalize(song.Album) ? 0.05 : 0);
     }
+
+    internal static bool HasMatchingTitle(string source, string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate) || VersionKey(source) != VersionKey(candidate))
+        {
+            return false;
+        }
+
+        var sourceTitle = Normalize(Decorations().Replace(source, ""));
+        return sourceTitle.Length > 0 && sourceTitle == Normalize(Decorations().Replace(candidate, ""));
+    }
+
+    internal static long? DurationDifferenceMs(int source, long candidate) =>
+        source > 0 && candidate > 0 ? Math.Abs(source - candidate) : null;
 
     private static string VersionKey(string title) => string.Join(' ', VersionSuffix().Matches(title)
         .Select(match => Normalize(match.Groups["tag"].Value)).Distinct().Order(StringComparer.Ordinal));

@@ -39,7 +39,11 @@ volumes:
 
 Set **Report Output Folder** to `/reports`. Open `/srv/web/playlist-status/playlist-status.html` on the host, or serve the folder through an existing web server. The file contains playlist and track names. Limit web access to the intended viewers.
 
-Filter the report by track or status. **Found in Navidrome** includes confident matches from other albums, singles, or compilations. **Artist in Lidarr · Missing from Navidrome** means the primary artist is in Lidarr and the last successful sync found no confident match for that track. A playlist is **Pending** until a sync succeeds for its current Navidrome destination. A failed refresh displays the last successful results as **Stale**. After upgrading, run **Import List Sync** to populate the report.
+Click a playlist heading to expand or collapse its tracks. A single playlist opens expanded. Reports with multiple playlists open collapsed. Track search and the status filter open playlists with matches and hide the rest. Clearing both filters restores the previous open and closed states.
+
+**Found in Navidrome** includes confident matches from other albums, singles, or compilations. **Artist in Lidarr · Missing from Navidrome** means Lidarr lists the track and the last successful sync found no confident Navidrome match. A Lidarr catalog entry counts even before an audio file is imported. **Artist in Lidarr · Track missing from Lidarr** means the primary artist is in Lidarr and the report found no matching track in its local catalog.
+
+A playlist is **Pending** until a sync succeeds for its current Navidrome destination. A failed refresh displays the last successful sync results as **Stale**. After upgrading, run **Import List Sync** to populate the report.
 
 ## Build and test
 
