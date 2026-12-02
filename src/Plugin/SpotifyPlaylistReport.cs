@@ -97,11 +97,24 @@ public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderIn
         var artistIds = artistNames.Select(name => uniqueArtists[name].ArtistMetadataId).Distinct();
 
         // Lidarr's artist-track service filters by selected release. A catalog entry can be on any stored release.
-        var tracks = artistIds.Chunk(500).SelectMany(batch => database.Query<Track>(new SqlBuilder(database.DatabaseType)
-                .Join<Track, AlbumRelease>((track, release) => track.AlbumReleaseId == release.Id)
-                .Join<AlbumRelease, Album>((release, album) => release.AlbumId == album.Id)
-                .Where<Track>(track => batch.Contains(track.ArtistMetadataId))))
-            .ToLookup(track => track.ArtistMetadataId, track => new LidarrCatalogTrack(track.Title, track.Duration));
+        var tracks = artistIds.Chunk(500).SelectMany(batch => database.QueryJoined<Track, AlbumRelease, Album>(
+                new SqlBuilder(database.DatabaseType)
+                    .Join<Track, AlbumRelease>((track, release) => track.AlbumReleaseId == release.Id)
+                    .Join<AlbumRelease, Album>((release, album) => release.AlbumId == album.Id)
+                    .Where<Track>(track => batch.Contains(track.ArtistMetadataId)),
+                (track, release, album) =>
+                {
+                    track.AlbumRelease = release;
+                    track.Album = album;
+                    return track;
+                }))
+            .ToLookup(track => track.ArtistMetadataId, track =>
+            {
+                var release = track.AlbumRelease.Value;
+                var album = track.Album;
+                return new LidarrCatalogTrack(track.Title, track.Duration,
+                    new LidarrCatalogRelease(release.Id, release.Title, release.Disambiguation, album.Title, album.ForeignAlbumId));
+            });
 
         return artistNames.ToDictionary(name => name, name => tracks[uniqueArtists[name].ArtistMetadataId].ToArray(),
             StringComparer.Ordinal);
@@ -113,12 +126,13 @@ public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderIn
         var uri = SubsonicClient.ServerUri(settings.NavidromeUrl);
         var destinationKey = uri is not null && !string.IsNullOrWhiteSpace(settings.Username)
             ? SnapshotStore.DestinationKey(uri, settings.Username.Trim()) : null;
+        var lidarrWebUri = settings.LidarrWebUri;
         var state = SpotifyNavidromeImportList.OpenStore(folders, list.Id).Read();
         foreach (var id in settings.PlaylistIds)
         {
             var playlist = state.Playlists.GetValueOrDefault(id);
             var destination = destinationKey is null ? null : playlist?.Destinations.GetValueOrDefault(destinationKey);
-            yield return new ReportPlaylist(list.Name, id, playlist, destination);
+            yield return new ReportPlaylist(list.Name, id, playlist, destination, lidarrWebUri);
         }
     }
 }

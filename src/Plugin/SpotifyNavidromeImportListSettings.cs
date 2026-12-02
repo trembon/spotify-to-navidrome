@@ -40,6 +40,12 @@ public sealed class SpotifyNavidromeImportListSettings : IImportListSettings
         HelpText = "Absolute path visible to Lidarr, such as /reports in Docker. Leave blank to disable the HTML report for this list.")]
     public string ReportOutputFolder { get; set; } = "";
 
+    [FieldDefinition(10, Label = "Lidarr Web URL", Type = FieldType.Textbox,
+        HelpText = "Browser URL for Lidarr album links in the report. Include any reverse-proxy base path. Leave blank for plain text.")]
+    public string LidarrWebUrl { get; set; } = "";
+
+    internal Uri? LidarrWebUri => string.IsNullOrWhiteSpace(LidarrWebUrl) ? null : SubsonicClient.ServerUri(LidarrWebUrl);
+
     internal string[] PlaylistIds => (Playlists ?? []).Select(SpotifyHtmlSource.PlaylistId).OfType<string>()
         .Distinct(StringComparer.Ordinal).ToArray();
 
@@ -56,6 +62,9 @@ public sealed class SpotifyNavidromeImportListSettings : IImportListSettings
                 .WithMessage("Use a public open.spotify.com playlist URL or its 22-character ID.");
             RuleFor(settings => settings.NavidromeUrl).Must(url => url is not null && SubsonicClient.ServerUri(url) is not null)
                 .WithMessage("Enter an absolute HTTP or HTTPS Navidrome base URL.");
+            RuleFor(settings => settings.LidarrWebUrl)
+                .Must((settings, url) => string.IsNullOrWhiteSpace(url) || settings.LidarrWebUri is not null)
+                .WithMessage("Enter an absolute HTTP or HTTPS Lidarr URL without credentials, a query, or a fragment.");
             RuleFor(settings => settings.Username).NotEmpty();
             RuleFor(settings => settings.Password).NotEmpty();
             RuleFor(settings => settings.MatchThreshold).InclusiveBetween(0, 1);

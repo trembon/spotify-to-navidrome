@@ -132,17 +132,32 @@ try
     var report = new ReportPlaylist("List & friends", listId, null, new DestinationState
     {
         LastSuccessfulSync = firstSuccess with { Snapshot = reportSnapshot }
-    });
+    }, SubsonicClient.ServerUri(" https://lidarr.example.test/tools&music/lidarr "));
     var artists = PlaylistStatusReport.UniqueArtists(["Someone", "Ambiguous", "Ámbiguous", "Empty Catalog"], name => name);
+    const string albumId = "01234567-89ab-cdef-0123-456789abcdef";
+    var alternate = new LidarrCatalogRelease(1, "Deluxe <Edition>", "CD & digital", "Parent & Album", albumId);
+    var original = new LidarrCatalogRelease(2, "Parent & Album", null, "Parent & Album", albumId);
+    var catalogOnly = new LidarrCatalogRelease(3, "Catalog only", null, "Catalog only", null);
     var catalog = artists.ToDictionary(artist => artist.Key, artist => artist.Value == "Someone"
-        ? new LidarrCatalogTrack[] { new("Other Song", 170000), new("Unknown Length", 0) }
+        ? new LidarrCatalogTrack[] { new("Other Song", 170000, original), new("Other Song", 170000, alternate),
+            new("Other Song", 170000, alternate), new("Unknown Length", 0, catalogOnly),
+            new("Other Song", 191000, new(4, "Wrong duration", null, null, albumId)) }
         : []);
     PlaylistStatusReport.Write(directory.FullName, [report], catalog);
     var reportPath = Path.Combine(directory.FullName, PlaylistStatusReport.FileName);
     var html = File.ReadAllText(reportPath);
     Equal(true, html.Contains("List &amp; friends") && html.Contains("&lt;Chill &amp; Mix&gt;") &&
         html.Contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !html.Contains("<script>alert(1)</script>"));
-    Equal(true, html.Contains("<td>Original single</td><td>First Album</td>"));
+    Equal(true, html.Contains("<th scope=\"col\">Lidarr release</th>"));
+    Equal(false, html.Contains("Spotify release") || html.Contains("Navidrome release") ||
+        html.Contains("Original single") || html.Contains("First Album") || html.Contains("Wrong duration"));
+    var albumUrl = $"https://lidarr.example.test/tools&amp;music/lidarr/album/{albumId}";
+    const string alternateLabel = "Deluxe &lt;Edition&gt; (CD &amp; digital) &#183; Parent &amp; Album";
+    Equal(true, html.Contains($"<li><a href=\"{albumUrl}\">{alternateLabel}</a></li>" +
+        $"<li><a href=\"{albumUrl}\">Parent &amp; Album</a></li>"));
+    Equal(2, html.Split($"href=\"{albumUrl}\"").Length - 1);
+    Equal(true, html.Contains("<li>Catalog only</li>"));
+    Equal(7, html.Split("<td>—</td>").Length - 1);
     Equal(true, html.Contains("<details class=\"playlist\" open><summary>") && html.Contains("</summary><p class=\"spotify-link\">"));
     Equal(true, html.Contains("<option value=\"missing-lidarr\">Artist in Lidarr · Track missing from Lidarr</option>"));
     Sequence(["found", "missing", "missing-lidarr", "unmatched", "missing-lidarr", "missing", "unmatched", "missing-lidarr", "found"],
@@ -152,7 +167,7 @@ try
     Equal(0, directory.GetFiles("*.tmp").Length);
 
     var pendingReport = new ReportPlaylist("Pending list", listId, new PlaylistState { Snapshot = fixture }, null);
-    var staleReport = report with { Destination = new DestinationState
+    var staleReport = report with { LidarrWebUri = null, Destination = new DestinationState
     {
         RefreshFailure = PlaylistRefreshFailure.Spotify,
         LastSuccessfulSync = report.Destination!.LastSuccessfulSync
@@ -162,6 +177,8 @@ try
     Equal(2, multiple.Split("<details class=\"playlist\"><summary>").Length - 1);
     Equal(false, multiple.Contains("<details class=\"playlist\" open>"));
     Equal(true, multiple.Contains("<strong>Stale</strong> · 2/9 found in Navidrome") && multiple.Contains("Spotify refresh failed."));
+    Equal(true, multiple.Contains($"<li>{alternateLabel}</li>"));
+    Equal(false, multiple.Contains("/album/"));
     Equal(true, multiple.Contains("<strong>Pending</strong> · Waiting for a successful sync · 3 tracks"));
     Equal(3, multiple.Split("<tr data-status=\"pending\">").Length - 1);
 }

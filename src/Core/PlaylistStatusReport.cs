@@ -4,8 +4,10 @@ using System.Text;
 
 namespace SpotifyNavidrome;
 
-public sealed record ReportPlaylist(string ListName, string PlaylistId, PlaylistState? State, DestinationState? Destination);
-public sealed record LidarrCatalogTrack(string? Title, int DurationMs);
+public sealed record ReportPlaylist(string ListName, string PlaylistId, PlaylistState? State, DestinationState? Destination,
+    Uri? LidarrWebUri = null);
+public sealed record LidarrCatalogTrack(string? Title, int DurationMs, LidarrCatalogRelease Release);
+public sealed record LidarrCatalogRelease(int Id, string? Title, string? Disambiguation, string? AlbumTitle, string? ForeignAlbumId);
 
 public static class PlaylistStatusReport
 {
@@ -83,14 +85,13 @@ public static class PlaylistStatusReport
         {
             writer.Write("<div class=\"table\"><table aria-label=\"" + name + " tracks\">" +
                 "<thead><tr><th scope=\"col\">#</th><th scope=\"col\">Track</th><th scope=\"col\">Artist</th>" +
-                "<th scope=\"col\">Spotify release</th><th scope=\"col\">Navidrome release</th><th scope=\"col\">Status</th></tr></thead><tbody>");
+                "<th scope=\"col\">Lidarr release</th><th scope=\"col\">Status</th></tr></thead><tbody>");
             for (var index = 0; index < snapshot.Tracks.Length; index++)
             {
                 var track = snapshot.Tracks[index];
-                string? navidromeAlbum = null;
-                var status = success is null ? "pending"
-                    : success.MatchedAlbums.TryGetValue(track.Id, out navidromeAlbum) ? "found"
-                    : LidarrStatus(track, catalog);
+                (string status, LidarrCatalogRelease[] releases) = success is null ? ("pending", [])
+                    : success.MatchedAlbums.ContainsKey(track.Id) ? ("found", [])
+                    : FindLidarrReleases(track, catalog);
                 var label = status switch
                 {
                     "found" => "Found in Navidrome",
@@ -100,8 +101,9 @@ public static class PlaylistStatusReport
                     _ => "Pending"
                 };
                 writer.Write($"<tr data-status=\"{status}\"><td>{index + 1}</td><th scope=\"row\">{Html(track.Title)}</th>" +
-                    $"<td>{Html(string.Join(", ", track.Artists))}</td><td>{Html(track.Album ?? "—")}</td>" +
-                    $"<td>{Html(navidromeAlbum ?? "—")}</td><td>{label}</td></tr>");
+                    $"<td>{Html(string.Join(", ", track.Artists))}</td><td>");
+                WriteReleases(writer, releases, playlist.LidarrWebUri);
+                writer.Write($"</td><td>{label}</td></tr>");
             }
 
             writer.Write("</tbody></table></div>");
@@ -110,16 +112,64 @@ public static class PlaylistStatusReport
         writer.WriteLine("</details>");
     }
 
-    private static string LidarrStatus(SpotifyTrack track, IReadOnlyDictionary<string, LidarrCatalogTrack[]> catalog)
+    private static (string Status, LidarrCatalogRelease[] Releases) FindLidarrReleases(
+        SpotifyTrack track, IReadOnlyDictionary<string, LidarrCatalogTrack[]> catalog)
     {
         if (!catalog.TryGetValue(TrackMatcher.Normalize(track.Artists[0]), out var tracks))
         {
-            return "unmatched";
+            return ("unmatched", []);
         }
 
-        return tracks.Any(candidate => TrackMatcher.HasMatchingTitle(track.Title, candidate.Title) &&
-            TrackMatcher.DurationDifferenceMs(track.DurationMs, candidate.DurationMs) is not > TrackMatcher.MaximumDurationDifferenceMs)
-            ? "missing" : "missing-lidarr";
+        var releases = tracks.Where(candidate => TrackMatcher.HasMatchingTitle(track.Title, candidate.Title) &&
+                TrackMatcher.DurationDifferenceMs(track.DurationMs, candidate.DurationMs) is not > TrackMatcher.MaximumDurationDifferenceMs)
+            .Select(candidate => candidate.Release)
+            .DistinctBy(release => release.Id)
+            .OrderBy(release => release.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(release => release.AlbumTitle, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(release => release.Id)
+            .ToArray();
+        return (releases.Length > 0 ? "missing" : "missing-lidarr", releases);
+    }
+
+    private static void WriteReleases(TextWriter writer, LidarrCatalogRelease[] releases, Uri? lidarrWebUri)
+    {
+        if (releases.Length == 0)
+        {
+            writer.Write("—");
+            return;
+        }
+
+        writer.Write("<ul class=\"lidarr-releases\">");
+        foreach (var release in releases)
+        {
+            var title = string.IsNullOrWhiteSpace(release.Title) ? release.AlbumTitle : release.Title;
+            var label = string.IsNullOrWhiteSpace(title) ? "Unnamed release" : title;
+            if (!string.IsNullOrWhiteSpace(release.Disambiguation))
+            {
+                label += $" ({release.Disambiguation})";
+            }
+
+            if (!string.IsNullOrWhiteSpace(release.AlbumTitle) &&
+                !string.Equals(title, release.AlbumTitle, StringComparison.OrdinalIgnoreCase))
+            {
+                label += $" · {release.AlbumTitle}";
+            }
+
+            writer.Write("<li>");
+            if (lidarrWebUri is not null && Guid.TryParse(release.ForeignAlbumId, out var albumId) && albumId != Guid.Empty)
+            {
+                var href = new Uri(lidarrWebUri, $"album/{albumId:D}");
+                writer.Write($"<a href=\"{Html(href.AbsoluteUri)}\">{Html(label)}</a>");
+            }
+            else
+            {
+                writer.Write(Html(label));
+            }
+
+            writer.Write("</li>");
+        }
+
+        writer.Write("</ul>");
     }
 
     private static string Html(string value) => WebUtility.HtmlEncode(value);
@@ -147,6 +197,7 @@ public static class PlaylistStatusReport
           .table { overflow-x: auto; }
           table { width: 100%; border-collapse: collapse; }
           th, td { padding: .5rem; text-align: left; vertical-align: top; border-bottom: 1px solid GrayText; }
+          .lidarr-releases { list-style: none; margin: 0; padding: 0; }
           [hidden] { display: none; }
         </style>
         </head>

@@ -235,6 +235,8 @@ def run_integration(work, archive, from_github):
         assert any(plugin['name'] == 'spotify-to-navidrome' for plugin in lid('/api/v1/system/plugins'))
         report_field = next(field for field in schema['fields'] if field['name'] == 'reportOutputFolder')
         assert report_field['label'] == 'Report Output Folder' and not report_field.get('value'), report_field
+        lidarr_url_field = next(field for field in schema['fields'] if field['name'] == 'lidarrWebUrl')
+        assert lidarr_url_field['label'] == 'Lidarr Web URL' and not lidarr_url_field.get('value'), lidarr_url_field
         if from_github and archive is not None:
             with ZipFile(archive) as package:
                 for name in PLUGIN_FILES:
@@ -291,13 +293,15 @@ def run_integration(work, archive, from_github):
             command = lid(f'/api/v1/command/{command_id}')
             return command if command['status'] in ('completed', 'failed', 'aborted') else None
 
-        def update_list(list_id, *, enabled=None, report_folder=None):
+        def update_list(list_id, *, enabled=None, report_folder=None, lidarr_web_url=None):
             path = f'/api/v1/importlist/{list_id}'
             definition = lid(path)
             if enabled is not None:
                 definition['enableAutomaticAdd'] = enabled
             if report_folder is not None:
                 next(field for field in definition['fields'] if field['name'] == 'reportOutputFolder')['value'] = report_folder
+            if lidarr_web_url is not None:
+                next(field for field in definition['fields'] if field['name'] == 'lidarrWebUrl')['value'] = lidarr_web_url
             lid(path, definition, 'PUT')
 
         ids = []
@@ -313,6 +317,17 @@ def run_integration(work, archive, from_github):
                                      for field in schema['fields']]}
             lid('/api/v1/importlist/test', definition)
             if index == 0:
+                for url in ('/lidarr', 'ftp://lidarr.example.test', 'https://user:pass@lidarr.example.test',
+                            'https://lidarr.example.test?q=1', 'https://lidarr.example.test/#fragment'):
+                    invalid = {**definition, 'fields': [
+                        {**field, 'value': url} if field['name'] == 'lidarrWebUrl' else field
+                        for field in definition['fields']]}
+                    try:
+                        lid('/api/v1/importlist/test', invalid)
+                    except RuntimeError as error:
+                        assert 'HTTP 400' in str(error) and 'Lidarr URL' in str(error), error
+                    else:
+                        raise AssertionError(f'Accepted invalid Lidarr Web URL {url}')
                 assert not subsonic('getPlaylists')['playlists'].get('playlist'), 'Test wrote a playlist'
                 assert not report_file.exists(), 'Test wrote a playlist report'
             ids.append(lid('/api/v1/importlist', definition)['id'])
@@ -332,7 +347,9 @@ def run_integration(work, archive, from_github):
             refresh(list_id)
         report = report_file.read_text(encoding='utf-8')
         assert report.count('<strong>Current</strong>') == 3
-        assert f'<td>{albums_for(ARTISTS[1])[0]}</td><td>Fixture Compilation</td><td>Found in Navidrome</td>' in report
+        assert '<th scope="col">Lidarr release</th>' in report
+        assert 'Spotify release' not in report and 'Navidrome release' not in report
+        assert f'<th scope="row">{TITLES[2]}</th><td>{ARTISTS[1]}</td><td>—</td><td>Found in Navidrome</td>' in report
         assert PASSWORD not in report
         assert list(reports.iterdir()) == [report_file]
         print('Verified the shared HTML report, pending playlists, newly added artists, and alternate releases.', flush=True)
@@ -369,8 +386,19 @@ def run_integration(work, archive, from_github):
         refresh(ids[0])
         report = report_file.read_text(encoding='utf-8')
         assert f'<tr data-status="missing-lidarr"><td>1</td><th scope="row">{TITLES[1]}</th>' in report
-        assert f'<tr data-status="missing"><td>2</td><th scope="row">{TITLES[4]}</th>' in report
-        print('Verified Lidarr catalog absence and an alternate-release track with no imported file.', flush=True)
+        alternate_album = albums_for(ARTISTS[0])[0]
+        alternate_label = f'{alternate_album} Alternate &#183; {alternate_album}'
+        alternate_row = f'<td>2</td><th scope="row">{TITLES[4]}</th><td>{ARTISTS[0]}</td>'
+        release_list = '<td><ul class="lidarr-releases"><li>'
+        assert f'<tr data-status="missing">{alternate_row}{release_list}{alternate_label}</li>' in report
+
+        lidarr_web_url = 'https://lidarr.example.test/tools/lidarr'
+        alternate_link = f'<a href="{lidarr_web_url}/album/{mbid(alternate_album)}">{alternate_label}</a>'
+        update_list(ids[0], lidarr_web_url=lidarr_web_url)
+        refresh(ids[0])
+        report = report_file.read_text(encoding='utf-8')
+        assert f'<tr data-status="missing">{alternate_row}{release_list}{alternate_link}</li>' in report
+        print('Verified Lidarr catalog absence and the album link for an alternate release with no imported file.', flush=True)
 
         playlist = next(item for item in subsonic('getPlaylists', 'viewer')['playlists']['playlist']
                         if item['name'] == '[Spotify] Fixture 0')
@@ -394,6 +422,7 @@ def run_integration(work, archive, from_github):
         report = report_file.read_text(encoding='utf-8')
         assert '<strong>Stale</strong> · 2/4 found in Navidrome' in report and 'Spotify refresh failed.' in report
         assert report.count('<strong>Current</strong>') == 2
+        assert f'<tr data-status="missing">{alternate_row}{release_list}{alternate_link}</li>' in report
         (fixtures / 'break-spotify').unlink()
         add_track(1)
         add_track(4)
@@ -403,6 +432,8 @@ def run_integration(work, archive, from_github):
         wait_for(lambda: all('Spotify playlists' not in row['message'] for row in health()), 'cleared health warnings')
         report = report_file.read_text(encoding='utf-8')
         assert '<strong>Current</strong> · 4/4 found in Navidrome' in report and '<strong>Stale</strong>' not in report
+        assert f'<tr data-status="found">{alternate_row}<td>—</td><td>Found in Navidrome</td>' in report
+        assert alternate_link not in report
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
 
         # Background syncs can still replace the writable report while the settings change.
