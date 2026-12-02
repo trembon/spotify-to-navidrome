@@ -5,13 +5,16 @@ using System.Text.RegularExpressions;
 
 namespace SpotifyNavidrome;
 
-public sealed record SpotifyTrack(string Id, string Title, string[] Artists, int DurationMs, string? Album = null);
+public sealed record SpotifyTrack(string Id, string Title, string[] Artists, int DurationMs, string? Album = null,
+    Guid? RecordingId = null);
 public sealed record PlaylistSnapshot(string Id, string Name, SpotifyTrack[] Tracks);
+public sealed record SpotifyAlbumPosition(string AlbumUrl, int TrackNumber, int? DiscNumber);
 
 public interface IPlaylistSource
 {
     PlaylistSnapshot ReadPlaylist(string id);
     string? ReadAlbum(string trackId);
+    SpotifyAlbumPosition? ReadAlbumPosition(string trackId);
 }
 
 public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSource
@@ -57,6 +60,9 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
 
     public string? ReadAlbum(string trackId) => IdPattern.IsMatch(trackId)
         ? ParseTrackAlbum(download(new Uri($"https://open.spotify.com/track/{trackId}"))) : null;
+
+    public SpotifyAlbumPosition? ReadAlbumPosition(string trackId) => IdPattern.IsMatch(trackId)
+        ? ParseAlbumPosition(download(new Uri($"https://open.spotify.com/track/{trackId}"))) : null;
 
     public static PlaylistSnapshot ParsePlaylist(string id, string html, Func<int?>? readPageTrackCount = null)
     {
@@ -145,6 +151,33 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
         var description = Attribute(descriptionTag, "content")?.Split(" · ", StringSplitOptions.TrimEntries);
         return description is [_, { Length: > 0 } album, "Song", var year] &&
             int.TryParse(year, NumberStyles.None, CultureInfo.InvariantCulture, out _) ? album : null;
+    }
+
+    public static SpotifyAlbumPosition? ParseAlbumPosition(string html)
+    {
+        var tags = MetaTags.Matches(html);
+        string? Content(string name) => tags.Where(tag => (Attribute(tag, "name") ?? Attribute(tag, "property")) == name)
+            .Select(tag => Attribute(tag, "content")).FirstOrDefault();
+
+        if (!Uri.TryCreate(Content("music:album"), UriKind.Absolute, out var album) ||
+            album.Scheme != Uri.UriSchemeHttps || album.Host != "open.spotify.com" ||
+            !album.IsDefaultPort || album.UserInfo.Length != 0 ||
+            !album.AbsolutePath.StartsWith("/album/", StringComparison.Ordinal) ||
+            !IdPattern.IsMatch(album.AbsolutePath[7..]) ||
+            !int.TryParse(Content("music:album:track"), NumberStyles.None, CultureInfo.InvariantCulture, out var track) ||
+            track <= 0)
+        {
+            return null;
+        }
+
+        var rawDisc = Content("music:album:disc");
+        if (rawDisc is null)
+        {
+            return new SpotifyAlbumPosition($"https://open.spotify.com{album.AbsolutePath}", track, null);
+        }
+
+        return int.TryParse(rawDisc, NumberStyles.None, CultureInfo.InvariantCulture, out var disc) && disc > 0
+            ? new SpotifyAlbumPosition($"https://open.spotify.com{album.AbsolutePath}", track, disc) : null;
     }
 
     private static int? ReadPageTrackCount(string html)

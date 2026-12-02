@@ -7,7 +7,8 @@ using System.Text.RegularExpressions;
 
 namespace SpotifyNavidrome;
 
-public sealed record NavSong(string Id, string? Title, string? Artist, string? AlbumArtist, string? Album, int Duration);
+public sealed record NavSong(string Id, string? Title, string? Artist, string? AlbumArtist, string? Album, int Duration,
+    string? MusicBrainzId = null);
 
 public sealed record NavAlbum(string Id, string? Name);
 public sealed record NavPlaylist(string Id, string? Name, string? Comment, string? Owner, bool Public,
@@ -180,11 +181,11 @@ public static partial class TrackMatcher
             .FirstOrDefault();
     }
 
-    public static string Query(SpotifyTrack track) => $"{track.Artists[0]} {UndecoratedTitle(track.Title)}";
+    public static string Query(SpotifyTrack track) => $"{track.Artists[0]} {SearchTitle(track)}";
 
     internal static string? AlternateQuery(SpotifyTrack track)
     {
-        var title = UndecoratedTitle(track.Title);
+        var title = SearchTitle(track);
         var alternate = PartNumber().Replace(title, match =>
             match.Value.Equals("Part", StringComparison.OrdinalIgnoreCase) ? "Pt." : "Part");
         return alternate == title ? null : $"{track.Artists[0]} {alternate}";
@@ -192,8 +193,11 @@ public static partial class TrackMatcher
 
     private static double Score(SpotifyTrack track, NavSong song, long? durationDifference)
     {
-        if (!HasMatchingTitle(track.Title, song.Title) ||
-            !track.Artists.Any(artist => Normalize(artist) == Normalize(song.Artist) || Normalize(artist) == Normalize(song.AlbumArtist)))
+        var sameTrack = track.RecordingId is { } recordingId
+            ? Guid.TryParse(song.MusicBrainzId, out var actual) && actual == recordingId
+            : HasMatchingTitle(track.Title, song.Title) &&
+                track.Artists.Any(artist => Normalize(artist) == Normalize(song.Artist) || Normalize(artist) == Normalize(song.AlbumArtist));
+        if (!sameTrack)
         {
             return -1;
         }
@@ -207,6 +211,23 @@ public static partial class TrackMatcher
         return 0.85 + (durationDifference is <= 3000 ? 0.10 : 0) +
             (album.Length > 0 && album == Normalize(song.Album) ? 0.05 : 0);
     }
+
+    internal static string? CollaborationTitle(SpotifyTrack track)
+    {
+        var title = track.Title.TrimEnd();
+        var credit = title.LastIndexOf(" (with ", StringComparison.OrdinalIgnoreCase);
+        if (credit <= 0 || !title.EndsWith(')'))
+        {
+            return null;
+        }
+
+        var guest = Normalize(title[(credit + 7)..^1]);
+        return guest.Length > 0 && track.Artists.Skip(1).Any(artist => Normalize(artist) == guest)
+            ? title[..credit] : null;
+    }
+
+    private static string SearchTitle(SpotifyTrack track) =>
+        UndecoratedTitle((track.RecordingId is not null ? CollaborationTitle(track) : null) ?? track.Title);
 
     internal static bool HasMatchingTitle(string source, string? candidate)
     {

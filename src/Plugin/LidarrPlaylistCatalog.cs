@@ -1,3 +1,4 @@
+using System.Globalization;
 using NzbDrone.Core.Datastore;
 using NzbDrone.Core.Music;
 
@@ -25,17 +26,22 @@ internal sealed class LidarrPlaylistCatalog(IArtistService artists, IMainDatabas
                 (track, release, album) =>
                 {
                     track.Album = album;
+                    track.AlbumRelease = release;
                     return track;
                 }))
             .ToLookup(track => track.ArtistMetadataId, track =>
             {
                 var album = track.Album;
-                Guid? albumId = Guid.TryParse(album.ForeignAlbumId, out var guid) && guid != Guid.Empty ? guid : null;
+                var release = track.AlbumRelease.Value;
+                int.TryParse(track.TrackNumber, NumberStyles.None, CultureInfo.InvariantCulture, out var trackNumber);
                 return new LidarrCatalogTrack(track.Title, track.Duration,
-                    new LidarrCatalogAlbum(album.Id, album.Title, albumId), track.HasFile);
+                    new LidarrCatalogAlbum(album.Id, album.Title, MusicBrainzId(album.ForeignAlbumId)), track.HasFile,
+                    MusicBrainzId(track.ForeignRecordingId), MusicBrainzId(release.ForeignReleaseId), trackNumber, track.MediumNumber);
             });
 
         return artistNames.ToDictionary(name => name, name => catalog[_artists.Value[name].ArtistMetadataId].ToArray(),
             StringComparer.Ordinal);
     }
+
+    private static Guid? MusicBrainzId(string? value) => Guid.TryParse(value, out var id) && id != Guid.Empty ? id : null;
 }

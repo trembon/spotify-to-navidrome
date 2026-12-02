@@ -28,12 +28,16 @@ PYTHON = ('docker.io/library/python:3.12-alpine'
 REPOSITORY = 'https://github.com/trembon/spotify-to-navidrome'
 PASSWORD = 'disposable-integration-test'
 ARTISTS = ['Fixture North', 'Fixture South', 'Fixture East']
-TITLES = ['Iron Man', 'Quiet Horizon', 'Open Trail', 'Blue Bridge', 'Another Brick in the Wall, Part 2']
-SPOTIFY_TITLES = ['Iron Man - 2012 - Remaster', *TITLES[1:4], 'Another Brick in the Wall, Pt. 2']
+TITLES = ['Iron Man', 'Quiet Horizon', 'Open Trail', 'Blue Bridge', 'Rein Me In']
+SPOTIFY_TITLES = ['Iron Man - 2012 - Remaster', *TITLES[1:4], 'Rein Me In (with Olivia Dean)']
 LISTS = ['A' * 22, 'B' * 22, 'C' * 22]
 PLUGIN_FILES = {'Lidarr.Plugin.SpotifyNavidrome.dll', 'Lidarr.Plugin.SpotifyNavidrome.deps.json'}
-TRACKS = ['D' * 22, 'E' * 22, 'F' * 22, 'G' * 22, 'I' * 22]
+TRACKS = ['D' * 22, 'E' * 22, 'F' * 22, 'G' * 22, '0MUXBhPUDF8or0kfQ0EHwV']
 ARTIST_FOR_TRACK = [0, 0, 1, 2, 0]
+SPOTIFY_DUET_ALBUM = 'https://open.spotify.com/album/4gwfCCNRxAB1P62hlDCelM'
+DELUXE_RELEASE_ID = '65f5be99-1bf8-42af-a53a-de1f5e3211ea'
+DUET_ID = '57ca78f3-12b8-4e59-9e8e-b4b639a9d523'
+SOLO_ID = '635a10e6-7e5b-46d2-9109-3cd2d5684640'
 
 
 def mbid(name):
@@ -41,7 +45,7 @@ def mbid(name):
 
 
 def albums_for(artist):
-    first = '8‐Tracks' if artist == ARTISTS[0] else f'{artist} First Album'
+    first = 'People Watching' if artist == ARTISTS[0] else f'{artist} First Album'
     return [first, f'{artist} Second Album']
 
 
@@ -68,8 +72,16 @@ def album_resource(artist, album, include_release=False):
         data['artists'] = [artist_resource(artist)]
         titles = [album + ' Track']
         if artist == ARTISTS[0] and album == albums_for(artist)[0]:
+            alternate = release_resource(artist, album + ' Alternate', [TITLES[4]])
+            alternate['tracks'][0]['recordingId'] = DUET_ID
+            deluxe = release_resource(artist, album + ' Deluxe', [TITLES[4], TITLES[4]])
+            deluxe['id'] = DELUXE_RELEASE_ID
+            deluxe['media'].append(dict(name='', position=2, format='Digital Media'))
+            deluxe['tracks'][0].update(id=mbid('deluxe solo'), recordingId=SOLO_ID, trackNumber='8', trackPosition=8)
+            deluxe['tracks'][1].update(id=mbid('deluxe duet'), recordingId=DUET_ID, mediumNumber=2,
+                                       trackNumber='4', trackPosition=4)
             data['releases'] = [release_resource(artist, album, [*titles, TITLES[0]]),
-                                release_resource(artist, album + ' Alternate', [TITLES[4]])]
+                                alternate, deluxe, release_resource(artist, album + ' Credited', [SPOTIFY_TITLES[4]])]
         else:
             data['releases'] = [release_resource(artist, album, titles)]
     return data
@@ -94,7 +106,7 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
                 return
             index = LISTS.index(item)
             rows = [dict(uri=f'spotify:track:{TRACKS[i]}', title=SPOTIFY_TITLES[i],
-                         subtitle=ARTISTS[ARTIST_FOR_TRACK[i]], duration=12000)
+                         subtitle=ARTISTS[ARTIST_FOR_TRACK[i]] + (',\u00a0Olivia Dean' if i == 4 else ''), duration=12000)
                     for i in [[1, 4, 0, 0], [2], [3]][index]]
             entity = dict(uri=f'spotify:playlist:{item}', title=f'Fixture {index}', trackList=rows)
             payload = dict(props=dict(pageProps=dict(state=dict(data=dict(entity=entity)))))
@@ -102,6 +114,18 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
         elif path.path == f'/track/{TRACKS[2]}':
             self.respond(f'<meta property="og:description" content="{ARTISTS[1]} · {albums_for(ARTISTS[1])[0]} · Song · 2020">'
                          '<meta name="music:album" content="https://open.spotify.com/album/HHHHHHHHHHHHHHHHHHHHHH">')
+        elif path.path == f'/track/{TRACKS[4]}':
+            self.respond(f'<meta name="music:album" content="{SPOTIFY_DUET_ALBUM}">'
+                         '<meta name="music:album:track" content="4">')
+        elif path.path == '/ws/2/url':
+            query = parse_qs(path.query)
+            if query != {'resource': [SPOTIFY_DUET_ALBUM], 'inc': ['release-rels'], 'fmt': ['json']}:
+                self.respond({'error': 'Unexpected MusicBrainz request'}, 400)
+                return
+            with Path('/fixture/musicbrainz-requests').open('a') as calls:
+                calls.write(SPOTIFY_DUET_ALBUM + '\n')
+            self.respond(dict(resource=SPOTIFY_DUET_ALBUM,
+                              relations=[dict(type='free streaming', release=dict(id=DELUXE_RELEASE_ID))]))
         elif path.path == '/metadata/search':
             query = parse_qs(path.query)
             term = query['query'][0]
@@ -127,7 +151,7 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
 
         body = self.rfile.read(int(self.headers['Content-Length']))
         form = parse_qs(body.decode())
-        if self.path == '/rest/search3.view' and 'another brick in the wall' in form['query'][0].lower():
+        if self.path == '/rest/search3.view' and TITLES[4].lower() in form['query'][0].lower():
             self.respond({'subsonic-response': {'status': 'ok', 'searchResult3': {}}})
             return
 
@@ -199,7 +223,7 @@ def run_integration(work, archive, from_github):
     certificate = subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
                                   '-config', str(openssl_config), '-keyout', str(fixtures / 'key.pem'),
                                   '-out', str(fixtures / 'ca.crt'), '-subj', '/CN=open.spotify.com',
-                                  '-addext', 'subjectAltName=DNS:open.spotify.com',
+                                  '-addext', 'subjectAltName=DNS:open.spotify.com,DNS:musicbrainz.org',
                                   '-addext', 'basicConstraints=critical,CA:TRUE'], capture_output=True, text=True)
     if certificate.returncode:
         raise RuntimeError(f'Could not generate the fixture certificate: {certificate.stderr}')
@@ -215,7 +239,8 @@ def run_integration(work, archive, from_github):
     docker('network', 'create', network, capture=True)
     try:
         docker('run', '-d', '--name', fixture, '--network', network, '--network-alias', 'open.spotify.com',
-               '--network-alias', 'fixture', *mount(fixtures, '/fixture'), PYTHON, 'python', '/fixture/integration.py', '--serve', capture=True)
+               '--network-alias', 'musicbrainz.org', '--network-alias', 'fixture', *mount(fixtures, '/fixture'), PYTHON,
+               'python', '/fixture/integration.py', '--serve', capture=True)
         docker('run', '-d', '--name', nav, '--network', network, '--network-alias', 'navidrome', '-p', '127.0.0.1::4533',
                '-e', 'ND_SCANNER_SCHEDULE=0', '-e', 'ND_ENABLEINSIGHTSCOLLECTOR=false', *mount(media, '/music'), NAVIDROME, capture=True)
         ownership = ['-e', f'PUID={os.getuid()}', '-e', f'PGID={os.getgid()}'] if hasattr(os, 'getuid') else []
@@ -283,12 +308,13 @@ def run_integration(work, archive, from_github):
                 raise RuntimeError(f'Navidrome {method}: {answer.get("error")}')
             return answer
 
-        def write_track(index, path):
+        def write_track(index, path, recording_id=None):
             artist = ARTISTS[ARTIST_FOR_TRACK[index]]
-            album = 'Fixture Compilation' if index == 2 else albums_for(artist)[0].replace('‐', '-')
+            album = 'Fixture Compilation' if index == 2 else albums_for(artist)[0]
+            recording_tag = ['-metadata', f'musicbrainz_trackid={recording_id}'] if recording_id else []
             docker('exec', nav, 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
                    '-i', 'anullsrc=r=8000:cl=mono', '-t', '12', '-metadata', f'title={TITLES[index]}',
-                   '-metadata', f'artist={artist}', '-metadata', f'album={album}', path)
+                   '-metadata', f'artist={artist}', '-metadata', f'album={album}', *recording_tag, path)
 
         def add_track(index):
             write_track(index, f'/music/{index}.flac')
@@ -303,7 +329,8 @@ def run_integration(work, archive, from_github):
 
         for index in (0, 2, 3):
             add_track(index)
-        scan_for(3)
+        write_track(4, '/music/solo.flac', SOLO_ID)
+        scan_for(3, 4)
 
         def run_command(name, **params):
             command = lid('/api/v1/command', dict(name=name, **params))
@@ -413,7 +440,7 @@ def run_integration(work, archive, from_github):
         assert f'<tr data-status="missing-lidarr"><td>1</td><th scope="row">{TITLES[1]}</th>' in report
         alternate_album = albums_for(ARTISTS[0])[0]
         alternate_label = alternate_album
-        alternate_row = f'<td>2</td><th scope="row">{SPOTIFY_TITLES[4]}</th><td>{ARTISTS[0]}</td>'
+        alternate_row = f'<td>2</td><th scope="row">{SPOTIFY_TITLES[4]}</th><td>{ARTISTS[0]}, Olivia Dean</td>'
         album_list = '<td><ul class="lidarr-albums"><li>'
         no_file_status = 'Cataloged in Lidarr · No file imported · No Navidrome match'
         assert f'<tr data-status="missing">{alternate_row}{album_list}{alternate_label}</li></ul></td><td>{no_file_status}</td>' in report
@@ -424,6 +451,8 @@ def run_integration(work, archive, from_github):
         refresh(ids[0])
         report = report_file.read_text(encoding='utf-8')
         assert f'<tr data-status="missing">{alternate_row}{album_list}{alternate_link}</li>' in report
+        musicbrainz_requests = fixtures / 'musicbrainz-requests'
+        assert not musicbrainz_requests.exists(), 'Catalog-only tracks should not contact MusicBrainz'
         print('Verified Lidarr catalog absence and the album link for an alternate release with no imported file.', flush=True)
 
         playlist = next(item for item in subsonic('getPlaylists', 'viewer')['playlists']['playlist']
@@ -431,8 +460,11 @@ def run_integration(work, archive, from_github):
         playlist_id = playlist['id']
         assert playlist['public'] and '2/4' in playlist['comment'], playlist
 
+        def playlist_entries():
+            return subsonic('getPlaylist', 'viewer', id=playlist_id)['playlist']['entry']
+
         def titles_in_playlist():
-            return [song['title'] for song in subsonic('getPlaylist', 'viewer', id=playlist_id)['playlist']['entry']]
+            return [song['title'] for song in playlist_entries()]
 
         assert titles_in_playlist() == [TITLES[0], TITLES[0]]
         health = lambda: lid('/api/v1/health')
@@ -452,7 +484,7 @@ def run_integration(work, archive, from_github):
         (fixtures / 'break-spotify').unlink()
 
         # Import into Lidarr first, keeping the Navidrome library unchanged until its next scan.
-        write_track(4, '/tmp/album-lookup.flac')
+        write_track(4, '/tmp/album-lookup.flac', DUET_ID)
         docker('cp', f'{nav}:/tmp/album-lookup.flac', str(fixtures / 'album-lookup.flac'))
         flac = next(item['quality'] for item in lid('/api/v1/qualitydefinition') if item['quality']['name'] == 'FLAC')
         alternate_track = alternate_tracks[0]
@@ -466,18 +498,24 @@ def run_integration(work, archive, from_github):
         report = report_file.read_text(encoding='utf-8')
         assert f'<tr data-status="lidarr-file">{alternate_row}{album_list}{alternate_link} ' in report
         assert '<td>File in Lidarr · No Navidrome match</td>' in report
+        assert musicbrainz_requests.read_text().splitlines() == [SPOTIFY_DUET_ALBUM]
 
         add_track(1)
-        add_track(4)
-        scan_for(1, 4)
+        write_track(4, '/music/duet.flac', DUET_ID)
+        scan_for(1)
+        wait_for(lambda: any(song.get('musicBrainzId') == DUET_ID for song in
+                             subsonic('search3', query=TITLES[4]).get('searchResult3', {}).get('song', [])),
+                 'indexed Navidrome duet recording')
         refresh(ids[0])
         assert titles_in_playlist() == [TITLES[1], TITLES[4], TITLES[0], TITLES[0]]
+        assert playlist_entries()[1]['musicBrainzId'] == DUET_ID, playlist_entries()
         wait_for(lambda: all('Spotify playlists' not in row['message'] for row in health()), 'cleared health warnings')
         report = report_file.read_text(encoding='utf-8')
         assert '<strong>Current</strong> · 4/4 found in Navidrome' in report and '<strong>Stale</strong>' not in report
         assert f'<tr data-status="found">{alternate_row}<td>—</td><td>Found in Navidrome</td>' in report
         assert alternate_link not in report
-        print('Verified the imported-file status and Navidrome album fallback with empty song searches.', flush=True)
+        assert musicbrainz_requests.read_text().splitlines() == [SPOTIFY_DUET_ALBUM]
+        print('Verified the imported duet and selected its recording over the solo with one MusicBrainz request.', flush=True)
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
 
         # Background syncs can still replace the writable report while the settings change.

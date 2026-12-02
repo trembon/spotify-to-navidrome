@@ -119,7 +119,8 @@ public static class PlaylistStatusReport
             return ("unmatched", []);
         }
 
-        var albums = LidarrCatalog.MatchAlbums(track, tracks);
+        var alternateRecording = LidarrCatalog.FindRecordingForTitle(track, tracks);
+        var albums = LidarrCatalog.MatchAlbums(track, tracks, alternateRecording);
         return (albums.Length == 0 ? "missing-lidarr" : albums[0].HasFile ? "lidarr-file" : "missing", albums);
     }
 

@@ -39,6 +39,7 @@ public sealed class SpotifyNavidromeImportList(
     };
 
     private static readonly SpotifyHtmlSource Spotify = new(DownloadSpotify);
+    private static readonly MusicBrainzClient MusicBrainz = new(Http);
 
     public override string Name => "Spotify Playlist (Scraped)";
     public override ImportListType ListType => ImportListType.Spotify;
@@ -68,7 +69,7 @@ public sealed class SpotifyNavidromeImportList(
                 var client = new SubsonicClient(Http, uri, owner, Settings.Password);
                 var catalog = new LidarrPlaylistCatalog(artists, database);
                 var refresh = new PlaylistRefresh(Spotify, client, OpenStore(folders, Definition.Id),
-                    message => _logger.Warn(message), ReadCatalog);
+                    message => _logger.Warn(message), ReadCatalog, MusicBrainz);
                 var monitor = ((ImportListDefinition)Definition).ShouldMonitor switch
                 {
                     ImportListMonitorType.EntireArtist => MonitorMode.EntireArtist,
@@ -131,7 +132,7 @@ public sealed class SpotifyNavidromeImportList(
     private static string DownloadSpotify(Uri address)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, address);
-        request.Headers.UserAgent.ParseAdd("spotify-to-navidrome/0.1.6");
+        request.Headers.UserAgent.ParseAdd("spotify-to-navidrome/0.1.7");
         request.Headers.Accept.ParseAdd("text/html");
         request.Headers.AcceptLanguage.ParseAdd("en-US");
         using var response = Http.Send(request);

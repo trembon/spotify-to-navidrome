@@ -15,6 +15,8 @@ public sealed class ImportListState
 {
     public Dictionary<string, PlaylistState> Playlists { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> Albums { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, SpotifyAlbumPosition> AlbumPositions { get; init; } = new(StringComparer.Ordinal);
+    public Dictionary<string, CachedMusicBrainzRelease> MusicBrainzReleases { get; init; } = new(StringComparer.Ordinal);
 }
 
 public sealed class PlaylistState
@@ -74,7 +76,8 @@ public sealed class SnapshotStore(string directory, int listId)
 }
 
 public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrome, SnapshotStore store, Action<string> report,
-    Func<IEnumerable<SpotifyTrack>, IReadOnlyDictionary<string, LidarrCatalogTrack[]>>? readLidarrCatalog = null)
+    Func<IEnumerable<SpotifyTrack>, IReadOnlyDictionary<string, LidarrCatalogTrack[]>>? readLidarrCatalog = null,
+    MusicBrainzClient? musicBrainz = null)
 {
     public ImportEntry[] Run(IEnumerable<string> ids, MonitorMode monitor, bool featured, string destinationKey,
         string owner, string prefix, bool isPublic, double threshold)
@@ -82,6 +85,7 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
         var state = store.Read();
         var entries = new List<ImportEntry>();
         var albumLookup = new NavidromeAlbumLookup(navidrome);
+        var recordingLookup = new RecordingLookup(spotify, musicBrainz, state, report);
         foreach (var id in ids.Distinct(StringComparer.Ordinal))
         {
             if (!state.Playlists.TryGetValue(id, out var playlist))
@@ -161,7 +165,8 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
 
             try
             {
-                var result = Synchronize(snapshot, destination, owner, prefix, isPublic, threshold, albumLookup, () => store.Write(state));
+                var result = Synchronize(snapshot, destination, owner, prefix, isPublic, threshold, albumLookup,
+                    recordingLookup, () => store.Write(state));
                 destination.LastSuccessfulSync = result;
                 destination.RefreshFailure = null;
                 playlist.Health = playlist.Health with { Available = snapshot.Tracks.Count(track => result.MatchedAlbums.ContainsKey(track.Id)) };
@@ -180,9 +185,13 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
     }
 
     private PlaylistSyncResult Synchronize(PlaylistSnapshot snapshot, DestinationState destination, string owner, string prefix, bool isPublic,
-        double threshold, NavidromeAlbumLookup albumLookup, Action save)
+        double threshold, NavidromeAlbumLookup albumLookup, RecordingLookup recordingLookup, Action save)
     {
-        var uniqueTracks = snapshot.Tracks.DistinctBy(track => track.Id).ToArray();
+        var recordings = (destination.LastSuccessfulSync?.Snapshot.Tracks ?? [])
+            .Where(track => track.RecordingId is not null)
+            .DistinctBy(track => track.Id)
+            .ToDictionary(track => track.Id, track => track.RecordingId!.Value, StringComparer.Ordinal);
+        var uniqueTracks = snapshot.Tracks.DistinctBy(track => track.Id).Select(ApplyRecording).ToArray();
         var matches = uniqueTracks.ToDictionary(track => track.Id, track => FindSong(track, destination, threshold),
             StringComparer.Ordinal);
         MatchThroughAlbums();
@@ -232,8 +241,11 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
         }
 
         navidrome.UpdateMetadata(destination.PlaylistId!, prefix + snapshot.Name, comment, isPublic);
-        return new PlaylistSyncResult(snapshot, syncedAt,
+        return new PlaylistSyncResult(snapshot with { Tracks = snapshot.Tracks.Select(ApplyRecording).ToArray() }, syncedAt,
             accepted.ToDictionary(match => match.Key, match => match.Value!.Album, StringComparer.Ordinal));
+
+        SpotifyTrack ApplyRecording(SpotifyTrack track) =>
+            recordings.TryGetValue(track.Id, out var recording) ? track with { RecordingId = recording } : track;
 
         void MatchThroughAlbums()
         {
@@ -256,10 +268,30 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
                     continue;
                 }
 
-                var albumSongs = LidarrCatalog.MatchAlbums(track, candidates).Where(match => match.HasFile)
-                    .SelectMany(match => albumLookup.FindSongs(match.Album.Title));
-                matches[track.Id] = TrackMatcher.Match(track, albumSongs, threshold);
+                matches[track.Id] = MatchAlbumSongs(track, candidates);
+                if (matches[track.Id] is not null || track.RecordingId is not null)
+                {
+                    continue;
+                }
+
+                if (recordingLookup.FindRecording(track, candidates) is { } recording)
+                {
+                    recordings[track.Id] = recording;
+                    var verified = track with { RecordingId = recording };
+                    matches[track.Id] = FindSong(verified, destination, threshold) ?? MatchAlbumSongs(verified, candidates);
+                }
+                else if (LidarrCatalog.FindRecordingForTitle(track, candidates) is { } alternateRecording)
+                {
+                    matches[track.Id] = MatchAlbumSongs(track with { RecordingId = alternateRecording }, candidates);
+                }
             }
+        }
+
+        NavSong? MatchAlbumSongs(SpotifyTrack track, LidarrCatalogTrack[] candidates)
+        {
+            var songs = LidarrCatalog.MatchAlbums(track, candidates).Where(match => match.HasFile)
+                .SelectMany(match => albumLookup.FindSongs(match.Album.Title));
+            return TrackMatcher.Match(track, songs, threshold);
         }
     }
 

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Net;
 using System.Text.Json;
 using SpotifyNavidrome;
 
@@ -37,6 +39,21 @@ Equal("Rock & Roll", SpotifyHtmlSource.ParseTrackAlbum("""
     <meta content="Artist · Rock &amp; Roll · Song · 2026" property="og:description">
     <meta name="music:album" content="https://open.spotify.com/album/DDDDDDDDDDDDDDDDDDDDDD">
     """));
+Equal(new SpotifyAlbumPosition("https://open.spotify.com/album/4gwfCCNRxAB1P62hlDCelM", 4, null),
+    SpotifyHtmlSource.ParseAlbumPosition("""
+        <meta name="music:album" content="https://open.spotify.com/album/4gwfCCNRxAB1P62hlDCelM?si=test">
+        <meta name="music:album:track" content="4">
+        """));
+Equal(new SpotifyAlbumPosition("https://open.spotify.com/album/4gwfCCNRxAB1P62hlDCelM", 4, 2),
+    SpotifyHtmlSource.ParseAlbumPosition("""
+        <meta property="music:album" content="https://open.spotify.com/album/4gwfCCNRxAB1P62hlDCelM">
+        <meta name="music:album:track" content="4">
+        <meta name="music:album:disc" content="2">
+        """));
+Equal(null, SpotifyHtmlSource.ParseAlbumPosition("""
+    <meta name="music:album" content="https://open.spotify.com@malicious.example/album/4gwfCCNRxAB1P62hlDCelM">
+    <meta name="music:album:track" content="4">
+    """));
 
 Equal(song, TrackMatcher.Match(track, [song], .85));
 Equal(song, TrackMatcher.Match(track with { Album = "Other Release" }, [song], .85));
@@ -63,12 +80,17 @@ foreach (var version in new[] { "Live", "Edit", "Remix" })
     Equal(correspondingVersion, TrackMatcher.Match(versioned, [correspondingVersion], .85));
 }
 
-var brick = new SpotifyTrack("brick", "Another Brick in the Wall, Pt. 2", ["Pink Floyd"], 234000);
+var paranoid = new SpotifyTrack("paranoid", "Paranoid - 2012 - Remaster", ["Black Sabbath"], 168000, "Paranoid (Remaster)");
+var paranoidOriginal = new NavSong("paranoid-original", "Paranoid", "Black Sabbath", null, "Backtrackin’", 166);
+Equal("Black Sabbath Paranoid", TrackMatcher.Query(paranoid));
+Equal(paranoidOriginal, TrackMatcher.Match(paranoid, [paranoidOriginal], .85));
+
+var brick = new SpotifyTrack("brick", "Another Brick in the Wall, Pt. 2", ["Pink Floyd"], 238000);
 var brickOriginal = new NavSong("brick-original", "Another Brick in the Wall, Part 2", "Pink Floyd", null, "8-Tracks", 234);
 Equal(brickOriginal, TrackMatcher.Match(brick, [brickOriginal], .85));
 Equal(brickOriginal, TrackMatcher.Match(brick with { Title = "Another Brick in the Wall, Pt 2" }, [brickOriginal], .85));
 Equal(null, TrackMatcher.Match(brick, [brickOriginal with { Title = "Another Brick in the Wall, Part 1" }], .85));
-Equal(null, TrackMatcher.Match(brick, [brickOriginal with { Duration = 245 }], .85));
+Equal(null, TrackMatcher.Match(brick, [brickOriginal with { Duration = 249 }], .85));
 Equal(null, TrackMatcher.Match(brick, [brickOriginal with { Artist = "Cover band" }], .85));
 
 var directory = Directory.CreateTempSubdirectory("spotify-navidrome-tests-");
@@ -146,29 +168,30 @@ try
     {
         Song = alternateSong,
         SearchHandler = query => query == "Pink Floyd Another Song, Pt. 2" ? [alternateSong] : [],
-        Albums = [new("same", "8-Tracks"), new("unrelated", "8-Tracks Tribute")],
-        AlbumTracks = { ["same"] = [brickOriginal] }
+        Albums = [new("same", "8-Tracks"), new("unrelated", "8-Tracks Tribute"), new("backtrackin", paranoidOriginal.Album)],
+        AlbumTracks = { ["same"] = [brickOriginal], ["backtrackin"] = [paranoidOriginal] }
     };
     var albumStore = new SnapshotStore(directory.FullName, 2);
-    var albumSource = new FakeSpotify(fixture with { Tracks = [brick, alternateTrack, secondBrick, brick] });
+    var albumSource = new FakeSpotify(fixture with { Tracks = [brick, alternateTrack, secondBrick, paranoid, brick] });
     var albumRefresh = new PlaylistRefresh(albumSource, albumNav, albumStore, _ => { }, unmatched =>
     {
-        Sequence([brick.Id, secondBrick.Id], unmatched.Select(item => item.Id));
+        Sequence([brick.Id, secondBrick.Id, paranoid.Id], unmatched.Select(item => item.Id));
         return new Dictionary<string, LidarrCatalogTrack[]>
         {
             ["pink floyd"] =
             [
                 new(brickOriginal.Title, 234000, new(1, "8‐Tracks", null), true),
                 new(brickOriginal.Title, 234000, new(2, "Unimported", null), false)
-            ]
+            ],
+            ["black sabbath"] = [new(paranoidOriginal.Title, 166000, new(3, paranoidOriginal.Album, null), true)]
         };
     });
     albumRefresh.Run([listId], MonitorMode.EntireArtist, false, "destination", "owner", "[Spotify] ", true, .85);
-    Sequence([brickOriginal.Id, alternateSong.Id, brickOriginal.Id, brickOriginal.Id],
+    Sequence([brickOriginal.Id, alternateSong.Id, brickOriginal.Id, paranoidOriginal.Id, brickOriginal.Id],
         albumNav.Playlist!.Entries!.Select(item => item.Id));
-    Sequence(["8‐Tracks"], albumNav.AlbumSearches);
-    Sequence(["same"], albumNav.AlbumsOpened);
-    Equal(3, albumStore.Read().Playlists[listId].Destinations["destination"].LastSuccessfulSync!.MatchedAlbums.Count);
+    Sequence(["8‐Tracks", "Backtrackin’"], albumNav.AlbumSearches);
+    Sequence(["same", "backtrackin"], albumNav.AlbumsOpened);
+    Equal(4, albumStore.Read().Playlists[listId].Destinations["destination"].LastSuccessfulSync!.MatchedAlbums.Count);
 
     var reportSnapshot = fixture with
     {
@@ -247,10 +270,242 @@ try
     Equal(false, multiple.Contains("/album/"));
     Equal(true, multiple.Contains("<strong>Pending</strong> · Waiting for a successful sync · 3 tracks"));
     Equal(3, multiple.Split("<tr data-status=\"pending\">").Length - 1);
+    VerifyRecordingFallback(directory.FullName, listId);
+    VerifyAlternateRecordingTitles(directory.FullName, listId);
 }
 finally { directory.Delete(recursive: true); }
 
 Console.WriteLine("Passed parser, matcher, monitoring, refresh, recovery, and playlist report checks.");
+
+static void VerifyAlternateRecordingTitles(string directory, string playlistId)
+{
+    const string destination = "destination";
+    const string albumId = "silver-side-up";
+    var recording = Guid.Parse("5d789be8-fedf-4ddb-a429-0977731fb9ab");
+    var otherRecording = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee");
+    var track = new SpotifyTrack("nickelback", "How You Remind Me", ["Nickelback"], 223000);
+    var album = new LidarrCatalogAlbum(1, "Silver Side Up", null);
+    var single = new LidarrCatalogAlbum(2, "How You Remind Me", null);
+    var plainTitle = new LidarrCatalogTrack(track.Title, 224000, single, false, recording);
+    var imported = new LidarrCatalogTrack("How You Remind Me (- LP mix)", 223000, album, true, recording);
+    var indexed = new NavSong("lp-mix", imported.Title, "Nickelback", null, album.Title, 223, recording.ToString());
+    var catalog = new Dictionary<string, LidarrCatalogTrack[]> { ["nickelback"] = [plainTitle, imported] };
+    var nav = new FakeNavidrome { Albums = [new(albumId, album.Title)] };
+    var source = new FakeSpotify(new PlaylistSnapshot(playlistId, "Nickelback", [track]));
+    var store = new SnapshotStore(directory, 10);
+    var refresh = new PlaylistRefresh(source, nav, store, _ => { }, _ => catalog);
+
+    nav.AlbumTracks[albumId] = [];
+    Equal(true, SyncAndReadReport("lidarr-file", null).Contains($"<li>{album.Title} <span class=\"lidarr-file\">"));
+
+    var goldMix = indexed with { Id = "gold-mix", Title = "How You Remind Me (Gold mix)", MusicBrainzId = otherRecording.ToString() };
+    nav.AlbumTracks[albumId] = [goldMix, indexed with { MusicBrainzId = null }];
+    SyncAndReadReport("lidarr-file", null);
+
+    nav.AlbumTracks[albumId] = [goldMix, indexed with { Duration = 234 }];
+    SyncAndReadReport("lidarr-file", null);
+
+    nav.AlbumTracks[albumId] = [goldMix, indexed];
+    SyncAndReadReport("lidarr-file", null, .96);
+    SyncAndReadReport("found", indexed.Id);
+    Sequence([indexed.Id], nav.Playlist!.Entries!.Select(entry => entry.Id));
+
+    // A later catalog entry can make the local title ambiguous, even after a successful sync.
+    catalog["nickelback"] = [plainTitle, imported, plainTitle with { RecordingId = otherRecording }];
+    SyncAndReadReport("missing", null);
+
+    nav.Song = indexed with { Id = "exact-title", Title = track.Title, MusicBrainzId = null };
+    SyncAndReadReport("found", nav.Song.Id);
+
+    string SyncAndReadReport(string status, string? songId, double threshold = .85)
+    {
+        refresh.Run([playlistId], MonitorMode.EntireArtist, false, destination, "owner", "", true, threshold);
+        var state = store.Read().Playlists[playlistId].Destinations[destination];
+        Equal(songId, state.Matches.GetValueOrDefault(track.Id));
+        Equal(null, state.LastSuccessfulSync!.Snapshot.Tracks[0].RecordingId);
+        PlaylistStatusReport.Write(directory, [new ReportPlaylist("List", playlistId, null, state)], catalog);
+        var html = File.ReadAllText(Path.Combine(directory, PlaylistStatusReport.FileName));
+        Equal(true, html.Contains($"<tr data-status=\"{status}\">"));
+        return html;
+    }
+}
+
+static void VerifyRecordingFallback(string directory, string playlistId)
+{
+    const string albumUrl = "https://open.spotify.com/album/4gwfCCNRxAB1P62hlDCelM";
+    const string secondPlaylist = "XXXXXXXXXXXXXXXXXXXXXX";
+    var duetId = Guid.Parse("57ca78f3-12b8-4e59-9e8e-b4b639a9d523");
+    var soloId = Guid.Parse("635a10e6-7e5b-46d2-9109-3cd2d5684640");
+    var release = Guid.Parse("65f5be99-1bf8-42af-a53a-de1f5e3211ea");
+    var sibling = Guid.Parse("eb7de1d0-6081-4ae1-a877-d7bb68b7ce6a");
+    var duet = new SpotifyTrack("0MUXBhPUDF8or0kfQ0EHwV", "Rein Me In (with Olivia Dean)", ["Sam Fender", "Olivia Dean"], 340000);
+    var album = new LidarrCatalogAlbum(1, "People Watching", null);
+    var candidates = new LidarrCatalogTrack[]
+    {
+        new("Rein Me In", 339000, album, true, soloId, release, 8, 1),
+        new("Wild Long Lie", 364000, album, true, null, release, 4, 1),
+        new("Rein Me In", 339000, album, false, duetId, release, 4, 2),
+        new("Rein Me In", 340000, album, true, duetId, sibling, 4, 2),
+        new(duet.Title, 340000, album, false, Guid.NewGuid(), Guid.NewGuid(), 15, 1)
+    };
+    var catalog = new Dictionary<string, LidarrCatalogTrack[]> { ["sam fender"] = candidates };
+    var duetSong = new NavSong("duet", "Rein Me In", "Sam Fender", null, album.Title, 340, duetId.ToString());
+    var soloSong = duetSong with { Id = "solo", Duration = 339, MusicBrainzId = soloId.ToString() };
+    var source = new FakeSpotify(new PlaylistSnapshot(playlistId, "Duet", [duet]))
+    {
+        Positions = { [duet.Id] = new(albumUrl, 4, null) }
+    };
+    var nav = new FakeNavidrome
+    {
+        Albums = [new("album", album.Title)],
+        AlbumTracks = { ["album"] = [soloSong] },
+        SearchHandler = _ => [soloSong]
+    };
+    var stateStore = new SnapshotStore(directory, 3);
+    using var handler = new FakeMusicBrainz(album => MusicBrainzReply(album, release));
+    using var http = new HttpClient(handler);
+    var refresh = new PlaylistRefresh(source, nav, stateStore, _ => { }, _ => catalog, new MusicBrainzClient(http));
+    var beforeLookup = DateTimeOffset.UtcNow;
+    refresh.Run([playlistId], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+    var stored = stateStore.Read();
+    var savedRelease = stored.MusicBrainzReleases[albumUrl];
+    Equal(release, savedRelease.ReleaseId);
+    Equal(true, savedRelease.ExpiresAt >= beforeLookup.AddDays(30) &&
+        savedRelease.ExpiresAt <= DateTimeOffset.UtcNow.AddDays(30));
+    var state = stored.Playlists[playlistId].Destinations["destination"];
+    Equal(duetId, state.LastSuccessfulSync!.Snapshot.Tracks[0].RecordingId);
+    Equal(0, state.LastSuccessfulSync.MatchedAlbums.Count);
+    Equal(0, nav.Playlist!.Entries!.Length);
+    Sequence([albumUrl], handler.Requests);
+    PlaylistStatusReport.Write(directory, [new ReportPlaylist("List", playlistId, null, state)], catalog);
+    Equal(true, File.ReadAllText(Path.Combine(directory, PlaylistStatusReport.FileName))
+        .Contains("<tr data-status=\"lidarr-file\">"));
+
+    // A different Spotify ID on the same release reuses the saved album mapping.
+    var secondDuet = duet with { Id = "another-spotify-track" };
+    source.Snapshot = source.Snapshot with { Tracks = [duet, secondDuet] };
+    source.Positions[secondDuet.Id] = source.Positions[duet.Id];
+    nav.AlbumTracks["album"] = [soloSong, duetSong];
+    using var restartedHandler = new FakeMusicBrainz(_ => throw new InvalidOperationException("The saved mapping should be used."));
+    using var restartedHttp = new HttpClient(restartedHandler);
+    new PlaylistRefresh(source, nav, stateStore, _ => { }, _ => catalog, new MusicBrainzClient(restartedHttp))
+        .Run([playlistId], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+    Sequence(["duet", "duet"], nav.Playlist.Entries!.Select(entry => entry.Id));
+    Equal(0, restartedHandler.Requests.Count);
+    Equal(1, source.PositionReads.Count(id => id == duet.Id));
+
+    var qualifying = Enumerable.Range(1, 4).Select(number => duet with { Id = $"eligible-{number}" }).ToArray();
+    var derived = new FakeSpotify(new PlaylistSnapshot(playlistId, "One", [.. qualifying[..2], duet with { Id = "uncredited", Artists = ["Sam Fender"] }]));
+    derived.Playlists[secondPlaylist] = new PlaylistSnapshot(secondPlaylist, "Two", [qualifying[0], .. qualifying[2..]]);
+    for (var index = 0; index < qualifying.Length; index++)
+    {
+        derived.Positions[qualifying[index].Id] = new($"https://open.spotify.com/album/{new string((char)('A' + index), 22)}", 4, null);
+    }
+
+    var cacheStore = new SnapshotStore(directory, 4);
+    using var noMatchHandler = new FakeMusicBrainz(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+    using var noMatchHttp = new HttpClient(noMatchHandler);
+    beforeLookup = DateTimeOffset.UtcNow;
+    new PlaylistRefresh(derived, new FakeNavidrome(), cacheStore, _ => { }, _ => catalog, new MusicBrainzClient(noMatchHttp))
+        .Run([playlistId, secondPlaylist], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+    Sequence(qualifying[..3].Select(item => derived.Positions[item.Id].AlbumUrl).ToArray(), noMatchHandler.Requests);
+    for (var index = 1; index < noMatchHandler.RequestTimes.Count; index++)
+    {
+        Equal(true, Stopwatch.GetElapsedTime(noMatchHandler.RequestTimes[index - 1], noMatchHandler.RequestTimes[index]) >=
+            TimeSpan.FromSeconds(1));
+    }
+    var misses = cacheStore.Read().MusicBrainzReleases.Values;
+    Equal(3, misses.Count);
+    Equal(true, misses.All(entry => entry.ReleaseId is null && entry.ExpiresAt >= beforeLookup.AddDays(7) &&
+        entry.ExpiresAt <= DateTimeOffset.UtcNow.AddDays(7)));
+    Equal(false, derived.PositionReads.Contains("uncredited"));
+    using var nextHandler = new FakeMusicBrainz(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+    using var nextHttp = new HttpClient(nextHandler);
+    new PlaylistRefresh(derived, new FakeNavidrome(), cacheStore, _ => { }, _ => catalog, new MusicBrainzClient(nextHttp))
+        .Run([playlistId, secondPlaylist], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+    Sequence([derived.Positions[qualifying[3].Id].AlbumUrl], nextHandler.Requests);
+
+    var expiredState = cacheStore.Read();
+    var expired = DateTimeOffset.UtcNow.AddMinutes(-1);
+    var firstUrl = derived.Positions[qualifying[0].Id].AlbumUrl;
+    var secondUrl = derived.Positions[qualifying[1].Id].AlbumUrl;
+    expiredState.MusicBrainzReleases[firstUrl] = new CachedMusicBrainzRelease(release, expired);
+    expiredState.MusicBrainzReleases[secondUrl] = new CachedMusicBrainzRelease(null, expired);
+    cacheStore.Write(expiredState);
+    using var expiredHandler = new FakeMusicBrainz(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+    using var expiredHttp = new HttpClient(expiredHandler);
+    new PlaylistRefresh(derived, new FakeNavidrome(), cacheStore, _ => { }, _ => catalog, new MusicBrainzClient(expiredHttp))
+        .Run([playlistId, secondPlaylist], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+    Sequence([firstUrl, secondUrl], expiredHandler.Requests);
+
+    VerifyLookupFailure(5, _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+    VerifyLookupFailure(11, _ => new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+    VerifyLookupFailure(12, _ => throw new TaskCanceledException("Simulated MusicBrainz timeout."));
+
+    var ambiguousSource = new FakeSpotify(new PlaylistSnapshot(playlistId, "Ambiguous", [duet]))
+    {
+        Positions = { [duet.Id] = new(albumUrl, 4, null) }
+    };
+    VerifyUnresolved(6, album => MusicBrainzReply(album, release, sibling), candidates, 1);
+    VerifyUnresolved(7, album => MusicBrainzReply(album, release),
+        [.. candidates, new("Rein Me In", 340000, album, true, soloId, release, 4, 1)], 1);
+    VerifyUnresolved(8, album => MusicBrainzReply(album, release),
+        candidates.Select(candidate => candidate with { HasFile = false }).ToArray(), 0);
+
+    using var ordinaryHandler = new FakeMusicBrainz(_ => throw new InvalidOperationException("The ordinary match should win."));
+    using var ordinaryHttp = new HttpClient(ordinaryHandler);
+    var ordinaryNav = new FakeNavidrome { Song = duetSong with { Title = duet.Title } };
+    new PlaylistRefresh(ambiguousSource, ordinaryNav, new SnapshotStore(directory, 9), _ => { }, _ => catalog,
+        new MusicBrainzClient(ordinaryHttp)).Run([playlistId], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+    Equal(0, ordinaryHandler.Requests.Count);
+    Sequence(["duet"], ordinaryNav.Playlist!.Entries!.Select(entry => entry.Id));
+
+    void VerifyLookupFailure(int storeId, Func<string, HttpResponseMessage> respond)
+    {
+        var failures = new List<string>();
+        var failureStore = new SnapshotStore(directory, storeId);
+        using var failureHandler = new FakeMusicBrainz(respond);
+        using var failureHttp = new HttpClient(failureHandler);
+        new PlaylistRefresh(derived, new FakeNavidrome(), failureStore, failures.Add, _ => catalog, new MusicBrainzClient(failureHttp))
+            .Run([playlistId, secondPlaylist], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+        Equal(1, failures.Count);
+        Sequence([firstUrl], failureHandler.Requests);
+        var failedState = failureStore.Read();
+        Equal(0, failedState.MusicBrainzReleases.Count);
+        Equal(2, failedState.Playlists.Values.Count(playlist => playlist.Destinations["destination"].LastSuccessfulSync is not null));
+
+        var retrySource = new FakeSpotify(new PlaylistSnapshot(playlistId, "Retry", [qualifying[0]]));
+        using var retryHandler = new FakeMusicBrainz(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        using var retryHttp = new HttpClient(retryHandler);
+        new PlaylistRefresh(retrySource, new FakeNavidrome(), failureStore, _ => { }, _ => catalog, new MusicBrainzClient(retryHttp))
+            .Run([playlistId], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+        Sequence([firstUrl], retryHandler.Requests);
+    }
+
+    void VerifyUnresolved(int storeId, Func<string, HttpResponseMessage> respond, LidarrCatalogTrack[] rows, int calls)
+    {
+        using var unresolvedHandler = new FakeMusicBrainz(respond);
+        using var unresolvedHttp = new HttpClient(unresolvedHandler);
+        var unresolvedStore = new SnapshotStore(directory, storeId);
+        var unresolvedNav = new FakeNavidrome { Song = soloSong };
+        new PlaylistRefresh(ambiguousSource, unresolvedNav, unresolvedStore, _ => { },
+            _ => new Dictionary<string, LidarrCatalogTrack[]> { ["sam fender"] = rows }, new MusicBrainzClient(unresolvedHttp))
+            .Run([playlistId], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
+        var result = unresolvedStore.Read().Playlists[playlistId].Destinations["destination"].LastSuccessfulSync!;
+        Equal(null, result.Snapshot.Tracks[0].RecordingId);
+        Equal(0, result.MatchedAlbums.Count);
+        Equal(calls, unresolvedHandler.Requests.Count);
+    }
+}
+
+static HttpResponseMessage MusicBrainzReply(string album, params Guid[] releases) => new(HttpStatusCode.OK)
+{
+    Content = new StringContent(JsonSerializer.Serialize(new
+    {
+        resource = album,
+        relations = releases.Select(id => new { type = "free streaming", release = new { id } })
+    }))
+};
 
 static IEnumerable<ReportPlaylist> FailingReport(ReportPlaylist playlist)
 {
@@ -287,11 +542,14 @@ sealed class FakeSpotify(PlaylistSnapshot snapshot) : IPlaylistSource
     public int AlbumReads { get; private set; }
     public bool Fail { get; set; }
     public PlaylistSnapshot Snapshot { get; set; } = snapshot;
+    public Dictionary<string, PlaylistSnapshot> Playlists { get; } = new();
+    public Dictionary<string, SpotifyAlbumPosition> Positions { get; } = new();
+    public List<string> PositionReads { get; } = [];
 
     public PlaylistSnapshot ReadPlaylist(string id)
     {
         PlaylistReads++;
-        return Fail ? throw new InvalidDataException("Source unavailable") : Snapshot;
+        return Fail ? throw new InvalidDataException("Source unavailable") : Playlists.GetValueOrDefault(id, Snapshot);
     }
 
     public string? ReadAlbum(string id)
@@ -299,6 +557,36 @@ sealed class FakeSpotify(PlaylistSnapshot snapshot) : IPlaylistSource
         AlbumReads++;
         return id == Snapshot.Tracks[0].Id ? "First Album" : null;
     }
+
+    public SpotifyAlbumPosition? ReadAlbumPosition(string id)
+    {
+        PositionReads.Add(id);
+        return Positions.GetValueOrDefault(id);
+    }
+}
+
+sealed class FakeMusicBrainz(Func<string, HttpResponseMessage> respond) : HttpMessageHandler
+{
+    public List<string> Requests { get; } = [];
+    public List<long> RequestTimes { get; } = [];
+
+    protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var uri = request.RequestUri!;
+        if (uri.Host != "musicbrainz.org" || uri.AbsolutePath != "/ws/2/url" || request.Headers.UserAgent.Count == 0)
+        {
+            throw new InvalidOperationException("Unexpected MusicBrainz request.");
+        }
+
+        var resource = uri.Query.Split('&')[0]["?resource=".Length..];
+        var album = Uri.UnescapeDataString(resource);
+        Requests.Add(album);
+        RequestTimes.Add(Stopwatch.GetTimestamp());
+        return respond(album);
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(Send(request, cancellationToken));
 }
 
 sealed class FakeNavidrome : INavidrome
