@@ -8,6 +8,8 @@ using System.Text.RegularExpressions;
 namespace SpotifyNavidrome;
 
 public sealed record NavSong(string Id, string? Title, string? Artist, string? AlbumArtist, string? Album, int Duration);
+
+public sealed record NavAlbum(string Id, string? Name);
 public sealed record NavPlaylist(string Id, string? Name, string? Comment, string? Owner, bool Public,
     [property: JsonPropertyName("entry")] NavSong[]? Entries);
 
@@ -15,6 +17,8 @@ public interface INavidrome
 {
     void Ping();
     NavSong[] Search(string query);
+    NavAlbum[] SearchAlbums(string query);
+    NavSong[] GetAlbumSongs(string id);
     NavSong? GetSong(string id);
     NavPlaylist? GetPlaylist(string id);
     NavPlaylist[] GetPlaylists();
@@ -43,6 +47,12 @@ public sealed class SubsonicClient(HttpClient http, Uri baseUri, string user, st
 
     public NavSong[] Search(string query) => Read<NavSong[]>(Call("search3",
         [("query", query), ("artistCount", "0"), ("albumCount", "0"), ("songCount", "20")]), "searchResult3", "song") ?? [];
+
+    public NavAlbum[] SearchAlbums(string query) => Read<NavAlbum[]>(Call("search3",
+        [("query", query), ("artistCount", "0"), ("albumCount", "20"), ("songCount", "0")]), "searchResult3", "album") ?? [];
+
+    public NavSong[] GetAlbumSongs(string id) =>
+        Read<NavSong[]>(Call("getAlbum", [("id", id)], allowMissing: true), "album", "song") ?? [];
 
     public NavSong? GetSong(string id) => Read<NavSong>(Call("getSong", [("id", id)], allowMissing: true), "song");
 
@@ -114,6 +124,42 @@ public sealed class SubsonicClient(HttpClient http, Uri baseUri, string user, st
     }
 }
 
+internal sealed class NavidromeAlbumLookup(INavidrome navidrome)
+{
+    private readonly Dictionary<string, NavAlbum[]> _albums = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, NavSong[]> _songs = new(StringComparer.Ordinal);
+
+    public IEnumerable<NavSong> FindSongs(string? title)
+    {
+        var key = TrackMatcher.Normalize(title);
+        if (key.Length == 0)
+        {
+            yield break;
+        }
+
+        if (!_albums.TryGetValue(key, out var albums))
+        {
+            albums = navidrome.SearchAlbums(title!).Where(album =>
+                !string.IsNullOrWhiteSpace(album.Id) && TrackMatcher.Normalize(album.Name) == key).ToArray();
+            _albums.Add(key, albums);
+        }
+
+        foreach (var album in albums)
+        {
+            if (!_songs.TryGetValue(album.Id, out var songs))
+            {
+                songs = navidrome.GetAlbumSongs(album.Id);
+                _songs.Add(album.Id, songs);
+            }
+
+            foreach (var song in songs)
+            {
+                yield return song;
+            }
+        }
+    }
+}
+
 public static partial class TrackMatcher
 {
     internal const int MaximumDurationDifferenceMs = 10000;
@@ -134,7 +180,15 @@ public static partial class TrackMatcher
             .FirstOrDefault();
     }
 
-    public static string Query(SpotifyTrack track) => $"{track.Artists[0]} {Decorations().Replace(track.Title, "").Trim()}";
+    public static string Query(SpotifyTrack track) => $"{track.Artists[0]} {UndecoratedTitle(track.Title)}";
+
+    internal static string? AlternateQuery(SpotifyTrack track)
+    {
+        var title = UndecoratedTitle(track.Title);
+        var alternate = PartNumber().Replace(title, match =>
+            match.Value.Equals("Part", StringComparison.OrdinalIgnoreCase) ? "Pt." : "Part");
+        return alternate == title ? null : $"{track.Artists[0]} {alternate}";
+    }
 
     private static double Score(SpotifyTrack track, NavSong song, long? durationDifference)
     {
@@ -156,19 +210,24 @@ public static partial class TrackMatcher
 
     internal static bool HasMatchingTitle(string source, string? candidate)
     {
-        if (string.IsNullOrWhiteSpace(candidate) || VersionKey(source) != VersionKey(candidate))
+        if (string.IsNullOrWhiteSpace(candidate))
         {
             return false;
         }
 
-        var sourceTitle = Normalize(Decorations().Replace(source, ""));
-        return sourceTitle.Length > 0 && sourceTitle == Normalize(Decorations().Replace(candidate, ""));
+        var sourceTitle = PartNumber().Replace(source, "Part");
+        var candidateTitle = PartNumber().Replace(candidate, "Part");
+        var normalized = Normalize(UndecoratedTitle(sourceTitle));
+        return normalized.Length > 0 && normalized == Normalize(UndecoratedTitle(candidateTitle)) &&
+            VersionKey(sourceTitle) == VersionKey(candidateTitle);
     }
 
     internal static long? DurationDifferenceMs(int source, long candidate) =>
         source > 0 && candidate > 0 ? Math.Abs(source - candidate) : null;
 
-    private static string VersionKey(string title) => string.Join(' ', VersionSuffix().Matches(title)
+    private static string UndecoratedTitle(string title) => RemasterSuffix().Replace(FeaturedCredit().Replace(title, ""), "").Trim();
+
+    private static string VersionKey(string title) => string.Join(' ', VersionSuffix().Matches(RemasterSuffix().Replace(title, ""))
         .Select(match => Normalize(match.Groups["tag"].Value)).Distinct().Order(StringComparer.Ordinal));
 
     internal static string Normalize(string? input)
@@ -194,8 +253,14 @@ public static partial class TrackMatcher
         return string.Join(' ', builder.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries));
     }
 
-    [GeneratedRegex(@"\s*[\[(](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]|\s+[-–—]\s+(?:feat\.?|ft\.?|featuring)\s+.+$|\s+(?:[-–—]\s+|[\[(])?(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?)[)\]]?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex Decorations();
+    [GeneratedRegex(@"\s*[\[(](?:feat\.?|ft\.?|featuring)\s+[^)\]]+[)\]]|\s+[-–—]\s+(?:feat\.?|ft\.?|featuring)\s+.+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex FeaturedCredit();
+
+    [GeneratedRegex(@"\s+(?:[-–—]\s+|[\[(])?(?:\d{4}\s+(?:[-–—]\s+)?)?remaster(?:ed)?(?:\s+\d{4})?[)\]]?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex RemasterSuffix();
+
+    [GeneratedRegex(@"\b(?:pt\.?|part)(?=\s+\d+\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PartNumber();
 
     [GeneratedRegex(@"(?:[\[(]|\s[-–—]\s)\s*(?<tag>[^)\]]*\b(?:live|acoustic|remix|edit|demo|instrumental|karaoke|version)\b[^)\]]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex VersionSuffix();

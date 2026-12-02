@@ -41,9 +41,9 @@ Set **Report Output Folder** to `/reports`. Open `/srv/web/playlist-status/playl
 
 Click a playlist heading to expand or collapse its tracks. A single playlist opens expanded. Reports with multiple playlists open collapsed. Track search and the status filter open playlists with matches and hide the rest. Clearing both filters restores the previous open and closed states.
 
-**Found in Navidrome** includes confident matches from other albums, singles, or compilations. **Artist in Lidarr · Missing from Navidrome** means Lidarr lists the track and the last successful sync found no confident Navidrome match. A Lidarr catalog entry counts even before an audio file is imported. **Artist in Lidarr · Track missing from Lidarr** means the primary artist is in Lidarr and the report found no matching track in its local catalog.
+**Found in Navidrome** includes confident matches from other albums, singles, or compilations. When the last successful sync found no confident Navidrome match, the report distinguishes **File in Lidarr** from **Cataloged in Lidarr · No file imported**. **Artist in Lidarr · Track missing from Lidarr** means the primary artist is in Lidarr and the report found no matching track in its local catalog.
 
-For tracks listed in Lidarr and missing from Navidrome, the **Lidarr release** column shows matching editions. Set **Lidarr Web URL** on the Spotify import list to link those entries to their album pages. Use the Lidarr address you open in your browser, including any reverse-proxy base path such as `https://music.example.com/lidarr`. Leave the setting blank to show release names as plain text.
+For tracks listed in Lidarr without a Navidrome match, **Lidarr album** shows one album initially and puts albums with an imported copy first. Use **Show more** to see additional albums. Set **Lidarr Web URL** on the Spotify import list to link to the album pages. Use the Lidarr address you open in your browser, including any reverse-proxy base path such as `https://music.example.com/lidarr`. Leave the setting blank to show album names as plain text.
 
 A playlist is **Pending** until a sync succeeds for its current Navidrome destination. A failed refresh displays the last successful sync results as **Stale**. After upgrading, run **Import List Sync** to populate the report.
 

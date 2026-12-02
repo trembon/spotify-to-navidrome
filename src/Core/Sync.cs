@@ -73,13 +73,15 @@ public sealed class SnapshotStore(string directory, int listId)
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(uri.AbsoluteUri + "\n" + username)));
 }
 
-public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrome, SnapshotStore store, Action<string> report)
+public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrome, SnapshotStore store, Action<string> report,
+    Func<IEnumerable<SpotifyTrack>, IReadOnlyDictionary<string, LidarrCatalogTrack[]>>? readLidarrCatalog = null)
 {
     public ImportEntry[] Run(IEnumerable<string> ids, MonitorMode monitor, bool featured, string destinationKey,
         string owner, string prefix, bool isPublic, double threshold)
     {
         var state = store.Read();
         var entries = new List<ImportEntry>();
+        var albumLookup = new NavidromeAlbumLookup(navidrome);
         foreach (var id in ids.Distinct(StringComparer.Ordinal))
         {
             if (!state.Playlists.TryGetValue(id, out var playlist))
@@ -159,7 +161,7 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
 
             try
             {
-                var result = Synchronize(snapshot, destination, owner, prefix, isPublic, threshold, () => store.Write(state));
+                var result = Synchronize(snapshot, destination, owner, prefix, isPublic, threshold, albumLookup, () => store.Write(state));
                 destination.LastSuccessfulSync = result;
                 destination.RefreshFailure = null;
                 playlist.Health = playlist.Health with { Available = snapshot.Tracks.Count(track => result.MatchedAlbums.ContainsKey(track.Id)) };
@@ -178,27 +180,14 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
     }
 
     private PlaylistSyncResult Synchronize(PlaylistSnapshot snapshot, DestinationState destination, string owner, string prefix, bool isPublic,
-        double threshold, Action save)
+        double threshold, NavidromeAlbumLookup albumLookup, Action save)
     {
-        var matches = new Dictionary<string, NavSong?>(StringComparer.Ordinal);
-        var songs = new List<string>();
-        foreach (var track in snapshot.Tracks)
-        {
-            if (!matches.TryGetValue(track.Id, out var song))
-            {
-                var cachedId = destination.Matches.GetValueOrDefault(track.Id);
-                var cached = cachedId is null ? null : navidrome.GetSong(cachedId);
-                song = cached is null ? null : TrackMatcher.Match(track, [cached], threshold);
-                song ??= TrackMatcher.Match(track, navidrome.Search(TrackMatcher.Query(track)), threshold);
-                matches.Add(track.Id, song);
-            }
+        var uniqueTracks = snapshot.Tracks.DistinctBy(track => track.Id).ToArray();
+        var matches = uniqueTracks.ToDictionary(track => track.Id, track => FindSong(track, destination, threshold),
+            StringComparer.Ordinal);
+        MatchThroughAlbums();
 
-            if (song is not null)
-            {
-                songs.Add(song.Id);
-            }
-        }
-
+        var songs = snapshot.Tracks.Select(track => matches[track.Id]).OfType<NavSong>().Select(song => song.Id).ToList();
         var accepted = matches.Where(match => match.Value is not null).ToArray();
         destination.Matches = accepted.ToDictionary(match => match.Key, match => match.Value!.Id, StringComparer.Ordinal);
         var existing = destination.PlaylistId is { } knownId ? navidrome.GetPlaylist(knownId) : null;
@@ -245,6 +234,44 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
         navidrome.UpdateMetadata(destination.PlaylistId!, prefix + snapshot.Name, comment, isPublic);
         return new PlaylistSyncResult(snapshot, syncedAt,
             accepted.ToDictionary(match => match.Key, match => match.Value!.Album, StringComparer.Ordinal));
+
+        void MatchThroughAlbums()
+        {
+            if (readLidarrCatalog is null)
+            {
+                return;
+            }
+
+            var unmatched = uniqueTracks.Where(track => matches[track.Id] is null).ToArray();
+            if (unmatched.Length == 0)
+            {
+                return;
+            }
+
+            var catalog = readLidarrCatalog(unmatched);
+            foreach (var track in unmatched)
+            {
+                if (!catalog.TryGetValue(TrackMatcher.Normalize(track.Artists[0]), out var candidates))
+                {
+                    continue;
+                }
+
+                var albumSongs = LidarrCatalog.MatchAlbums(track, candidates).Where(match => match.HasFile)
+                    .SelectMany(match => albumLookup.FindSongs(match.Album.Title));
+                matches[track.Id] = TrackMatcher.Match(track, albumSongs, threshold);
+            }
+        }
+    }
+
+    private NavSong? FindSong(SpotifyTrack track, DestinationState destination, double threshold)
+    {
+        var cachedId = destination.Matches.GetValueOrDefault(track.Id);
+        var cached = cachedId is null ? null : navidrome.GetSong(cachedId);
+        var match = cached is null ? null : TrackMatcher.Match(track, [cached], threshold);
+        match ??= TrackMatcher.Match(track, navidrome.Search(TrackMatcher.Query(track)), threshold);
+        return match is null && TrackMatcher.AlternateQuery(track) is { } alternate
+            ? TrackMatcher.Match(track, navidrome.Search(alternate), threshold)
+            : match;
     }
 
     public static bool IsSourceFailure(Exception ex) => ex is IOException or InvalidDataException or HttpRequestException or JsonException or

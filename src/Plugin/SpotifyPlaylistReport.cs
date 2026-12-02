@@ -69,55 +69,22 @@ public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderIn
             return;
         }
 
-        var uniqueArtists = PlaylistStatusReport.UniqueArtists(artists.GetAllArtists(), artist => artist.Name);
+        var catalog = new LidarrPlaylistCatalog(artists, database);
         foreach (var (directory, group) in groups)
         {
             try
             {
                 var playlists = group.OrderBy(list => list.Id).SelectMany(ReadPlaylists).ToArray();
-                PlaylistStatusReport.Write(directory, playlists, ReadCatalog(playlists, uniqueArtists));
+                var unmatched = playlists.Select(playlist => playlist.Destination?.LastSuccessfulSync)
+                    .OfType<PlaylistSyncResult>()
+                    .SelectMany(sync => sync.Snapshot.Tracks.Where(track => !sync.MatchedAlbums.ContainsKey(track.Id)));
+                PlaylistStatusReport.Write(directory, playlists, catalog.Read(unmatched));
             }
             catch (Exception ex) when (PlaylistRefresh.IsSourceFailure(ex) || ex is DbException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
                 logger.Warn(ex, "Could not write Spotify playlist report to {0}.", directory);
             }
         }
-    }
-
-    private Dictionary<string, LidarrCatalogTrack[]> ReadCatalog(ReportPlaylist[] playlists,
-        IReadOnlyDictionary<string, Artist> uniqueArtists)
-    {
-        var artistNames = playlists.Select(playlist => playlist.Destination?.LastSuccessfulSync)
-            .OfType<PlaylistSyncResult>()
-            .SelectMany(sync => sync.Snapshot.Tracks.Where(track => !sync.MatchedAlbums.ContainsKey(track.Id)))
-            .Select(track => TrackMatcher.Normalize(track.Artists[0]))
-            .Distinct(StringComparer.Ordinal)
-            .Where(uniqueArtists.ContainsKey)
-            .ToArray();
-        var artistIds = artistNames.Select(name => uniqueArtists[name].ArtistMetadataId).Distinct();
-
-        // Lidarr's artist-track service filters by selected release. A catalog entry can be on any stored release.
-        var tracks = artistIds.Chunk(500).SelectMany(batch => database.QueryJoined<Track, AlbumRelease, Album>(
-                new SqlBuilder(database.DatabaseType)
-                    .Join<Track, AlbumRelease>((track, release) => track.AlbumReleaseId == release.Id)
-                    .Join<AlbumRelease, Album>((release, album) => release.AlbumId == album.Id)
-                    .Where<Track>(track => batch.Contains(track.ArtistMetadataId)),
-                (track, release, album) =>
-                {
-                    track.AlbumRelease = release;
-                    track.Album = album;
-                    return track;
-                }))
-            .ToLookup(track => track.ArtistMetadataId, track =>
-            {
-                var release = track.AlbumRelease.Value;
-                var album = track.Album;
-                return new LidarrCatalogTrack(track.Title, track.Duration,
-                    new LidarrCatalogRelease(release.Id, release.Title, release.Disambiguation, album.Title, album.ForeignAlbumId));
-            });
-
-        return artistNames.ToDictionary(name => name, name => tracks[uniqueArtists[name].ArtistMetadataId].ToArray(),
-            StringComparer.Ordinal);
     }
 
     private IEnumerable<ReportPlaylist> ReadPlaylists(ImportListDefinition list)

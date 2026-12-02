@@ -6,8 +6,6 @@ namespace SpotifyNavidrome;
 
 public sealed record ReportPlaylist(string ListName, string PlaylistId, PlaylistState? State, DestinationState? Destination,
     Uri? LidarrWebUri = null);
-public sealed record LidarrCatalogTrack(string? Title, int DurationMs, LidarrCatalogRelease Release);
-public sealed record LidarrCatalogRelease(int Id, string? Title, string? Disambiguation, string? AlbumTitle, string? ForeignAlbumId);
 
 public static class PlaylistStatusReport
 {
@@ -85,24 +83,25 @@ public static class PlaylistStatusReport
         {
             writer.Write("<div class=\"table\"><table aria-label=\"" + name + " tracks\">" +
                 "<thead><tr><th scope=\"col\">#</th><th scope=\"col\">Track</th><th scope=\"col\">Artist</th>" +
-                "<th scope=\"col\">Lidarr release</th><th scope=\"col\">Status</th></tr></thead><tbody>");
+                "<th scope=\"col\">Lidarr album</th><th scope=\"col\">Status</th></tr></thead><tbody>");
             for (var index = 0; index < snapshot.Tracks.Length; index++)
             {
                 var track = snapshot.Tracks[index];
-                (string status, LidarrCatalogRelease[] releases) = success is null ? ("pending", [])
+                (string status, LidarrAlbumMatch[] albums) = success is null ? ("pending", [])
                     : success.MatchedAlbums.ContainsKey(track.Id) ? ("found", [])
-                    : FindLidarrReleases(track, catalog);
+                    : FindLidarrAlbums(track, catalog);
                 var label = status switch
                 {
                     "found" => "Found in Navidrome",
-                    "missing" => "Artist in Lidarr · Missing from Navidrome",
+                    "lidarr-file" => "File in Lidarr · No Navidrome match",
+                    "missing" => "Cataloged in Lidarr · No file imported · No Navidrome match",
                     "missing-lidarr" => "Artist in Lidarr · Track missing from Lidarr",
                     "unmatched" => "No match",
                     _ => "Pending"
                 };
                 writer.Write($"<tr data-status=\"{status}\"><td>{index + 1}</td><th scope=\"row\">{Html(track.Title)}</th>" +
                     $"<td>{Html(string.Join(", ", track.Artists))}</td><td>");
-                WriteReleases(writer, releases, playlist.LidarrWebUri);
+                WriteAlbums(writer, albums, playlist.LidarrWebUri);
                 writer.Write($"</td><td>{label}</td></tr>");
             }
 
@@ -112,7 +111,7 @@ public static class PlaylistStatusReport
         writer.WriteLine("</details>");
     }
 
-    private static (string Status, LidarrCatalogRelease[] Releases) FindLidarrReleases(
+    private static (string Status, LidarrAlbumMatch[] Albums) FindLidarrAlbums(
         SpotifyTrack track, IReadOnlyDictionary<string, LidarrCatalogTrack[]> catalog)
     {
         if (!catalog.TryGetValue(TrackMatcher.Normalize(track.Artists[0]), out var tracks))
@@ -120,56 +119,57 @@ public static class PlaylistStatusReport
             return ("unmatched", []);
         }
 
-        var releases = tracks.Where(candidate => TrackMatcher.HasMatchingTitle(track.Title, candidate.Title) &&
-                TrackMatcher.DurationDifferenceMs(track.DurationMs, candidate.DurationMs) is not > TrackMatcher.MaximumDurationDifferenceMs)
-            .Select(candidate => candidate.Release)
-            .DistinctBy(release => release.Id)
-            .OrderBy(release => release.Title, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(release => release.AlbumTitle, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(release => release.Id)
-            .ToArray();
-        return (releases.Length > 0 ? "missing" : "missing-lidarr", releases);
+        var albums = LidarrCatalog.MatchAlbums(track, tracks);
+        return (albums.Length == 0 ? "missing-lidarr" : albums[0].HasFile ? "lidarr-file" : "missing", albums);
     }
 
-    private static void WriteReleases(TextWriter writer, LidarrCatalogRelease[] releases, Uri? lidarrWebUri)
+    private static void WriteAlbums(TextWriter writer, LidarrAlbumMatch[] albums, Uri? lidarrWebUri)
     {
-        if (releases.Length == 0)
+        if (albums.Length == 0)
         {
             writer.Write("—");
             return;
         }
 
-        writer.Write("<ul class=\"lidarr-releases\">");
-        foreach (var release in releases)
+        writer.Write("<ul class=\"lidarr-albums\">");
+        WriteAlbum(writer, albums[0], lidarrWebUri);
+        writer.Write("</ul>");
+        if (albums.Length == 1)
         {
-            var title = string.IsNullOrWhiteSpace(release.Title) ? release.AlbumTitle : release.Title;
-            var label = string.IsNullOrWhiteSpace(title) ? "Unnamed release" : title;
-            if (!string.IsNullOrWhiteSpace(release.Disambiguation))
-            {
-                label += $" ({release.Disambiguation})";
-            }
-
-            if (!string.IsNullOrWhiteSpace(release.AlbumTitle) &&
-                !string.Equals(title, release.AlbumTitle, StringComparison.OrdinalIgnoreCase))
-            {
-                label += $" · {release.AlbumTitle}";
-            }
-
-            writer.Write("<li>");
-            if (lidarrWebUri is not null && Guid.TryParse(release.ForeignAlbumId, out var albumId) && albumId != Guid.Empty)
-            {
-                var href = new Uri(lidarrWebUri, $"album/{albumId:D}");
-                writer.Write($"<a href=\"{Html(href.AbsoluteUri)}\">{Html(label)}</a>");
-            }
-            else
-            {
-                writer.Write(Html(label));
-            }
-
-            writer.Write("</li>");
+            return;
         }
 
-        writer.Write("</ul>");
+        writer.Write($"<details class=\"more-albums\"><summary><span class=\"show-more\">Show more ({albums.Length - 1})</span>" +
+            "<span class=\"show-less\">Show less</span></summary><ul class=\"lidarr-albums\">");
+        foreach (var album in albums.AsSpan(1))
+        {
+            WriteAlbum(writer, album, lidarrWebUri);
+        }
+
+        writer.Write("</ul></details>");
+    }
+
+    private static void WriteAlbum(TextWriter writer, LidarrAlbumMatch match, Uri? lidarrWebUri)
+    {
+        var album = match.Album;
+        var title = Html(string.IsNullOrWhiteSpace(album.Title) ? "Unnamed album" : album.Title);
+        writer.Write("<li>");
+        if (lidarrWebUri is not null && album.ForeignAlbumId is { } albumId)
+        {
+            var href = new Uri(lidarrWebUri, $"album/{albumId:D}");
+            writer.Write($"<a href=\"{Html(href.AbsoluteUri)}\">{title}</a>");
+        }
+        else
+        {
+            writer.Write(title);
+        }
+
+        if (match.HasFile)
+        {
+            writer.Write(" <span class=\"lidarr-file\">· File in Lidarr</span>");
+        }
+
+        writer.Write("</li>");
     }
 
     private static string Html(string value) => WebUtility.HtmlEncode(value);
@@ -197,7 +197,9 @@ public static class PlaylistStatusReport
           .table { overflow-x: auto; }
           table { width: 100%; border-collapse: collapse; }
           th, td { padding: .5rem; text-align: left; vertical-align: top; border-bottom: 1px solid GrayText; }
-          .lidarr-releases { list-style: none; margin: 0; padding: 0; }
+          .lidarr-albums { list-style: none; margin: 0; padding: 0; }
+          .more-albums summary { padding-block: 0; }
+          .more-albums:not([open]) .show-less, .more-albums[open] .show-more { display: none; }
           [hidden] { display: none; }
         </style>
         </head>
@@ -209,7 +211,8 @@ public static class PlaylistStatusReport
           <label>Status <select id="status">
             <option value="">All statuses</option>
             <option value="found">Found in Navidrome</option>
-            <option value="missing">Artist in Lidarr · Missing from Navidrome</option>
+            <option value="lidarr-file">File in Lidarr · No Navidrome match</option>
+            <option value="missing">Cataloged in Lidarr · No file imported · No Navidrome match</option>
             <option value="missing-lidarr">Artist in Lidarr · Track missing from Lidarr</option>
             <option value="unmatched">No match</option>
             <option value="pending">Pending</option>

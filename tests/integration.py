@@ -28,7 +28,8 @@ PYTHON = ('docker.io/library/python:3.12-alpine'
 REPOSITORY = 'https://github.com/trembon/spotify-to-navidrome'
 PASSWORD = 'disposable-integration-test'
 ARTISTS = ['Fixture North', 'Fixture South', 'Fixture East']
-TITLES = ['Paper Harbor', 'Quiet Horizon', 'Open Trail', 'Blue Bridge', 'Hidden Coast']
+TITLES = ['Iron Man', 'Quiet Horizon', 'Open Trail', 'Blue Bridge', 'Another Brick in the Wall, Part 2']
+SPOTIFY_TITLES = ['Iron Man - 2012 - Remaster', *TITLES[1:4], 'Another Brick in the Wall, Pt. 2']
 LISTS = ['A' * 22, 'B' * 22, 'C' * 22]
 PLUGIN_FILES = {'Lidarr.Plugin.SpotifyNavidrome.dll', 'Lidarr.Plugin.SpotifyNavidrome.deps.json'}
 TRACKS = ['D' * 22, 'E' * 22, 'F' * 22, 'G' * 22, 'I' * 22]
@@ -40,7 +41,8 @@ def mbid(name):
 
 
 def albums_for(artist):
-    return [f'{artist} First Album', f'{artist} Second Album']
+    first = '8‐Tracks' if artist == ARTISTS[0] else f'{artist} First Album'
+    return [first, f'{artist} Second Album']
 
 
 def artist_resource(artist, include_albums=False):
@@ -91,7 +93,7 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
                 self.respond('Temporary Spotify outage', 503)
                 return
             index = LISTS.index(item)
-            rows = [dict(uri=f'spotify:track:{TRACKS[i]}', title=TITLES[i],
+            rows = [dict(uri=f'spotify:track:{TRACKS[i]}', title=SPOTIFY_TITLES[i],
                          subtitle=ARTISTS[ARTIST_FOR_TRACK[i]], duration=12000)
                     for i in [[1, 4, 0, 0], [2], [3]][index]]
             entity = dict(uri=f'spotify:playlist:{item}', title=f'Fixture {index}', trackList=rows)
@@ -117,6 +119,22 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
             self.respond(dict(limited=True, items=[]))
         else:
             self.respond({}, 404)
+
+    def do_POST(self):
+        if not self.path.startswith('/rest/'):
+            self.respond({}, 404)
+            return
+
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        form = parse_qs(body.decode())
+        if self.path == '/rest/search3.view' and 'another brick in the wall' in form['query'][0].lower():
+            self.respond({'subsonic-response': {'status': 'ok', 'searchResult3': {}}})
+            return
+
+        request = Request('http://navidrome:4533' + self.path, data=body,
+                          headers={'Content-Type': self.headers['Content-Type']})
+        with urlopen(request, timeout=15) as response:
+            self.respond(json.load(response))
 
 
 def serve_fixtures():
@@ -265,12 +283,15 @@ def run_integration(work, archive, from_github):
                 raise RuntimeError(f'Navidrome {method}: {answer.get("error")}')
             return answer
 
-        def add_track(index):
+        def write_track(index, path):
             artist = ARTISTS[ARTIST_FOR_TRACK[index]]
-            album = 'Fixture Compilation' if index == 2 else albums_for(artist)[0]
+            album = 'Fixture Compilation' if index == 2 else albums_for(artist)[0].replace('‐', '-')
             docker('exec', nav, 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi',
                    '-i', 'anullsrc=r=8000:cl=mono', '-t', '12', '-metadata', f'title={TITLES[index]}',
-                   '-metadata', f'artist={artist}', '-metadata', f'album={album}', f'/music/{index}.flac')
+                   '-metadata', f'artist={artist}', '-metadata', f'album={album}', path)
+
+        def add_track(index):
+            write_track(index, f'/music/{index}.flac')
 
         def scan_for(*indices):
             subsonic('startScan', 'admin')
@@ -284,10 +305,13 @@ def run_integration(work, archive, from_github):
             add_track(index)
         scan_for(3)
 
-        def refresh(list_id):
-            command = lid('/api/v1/command', dict(name='ImportListSync', definitionId=list_id))
-            finished = wait_for(lambda: terminal_command(command['id']), 'Lidarr import command')
+        def run_command(name, **params):
+            command = lid('/api/v1/command', dict(name=name, **params))
+            finished = wait_for(lambda: terminal_command(command['id']), f'Lidarr {name} command')
             assert finished['status'] == 'completed', finished
+
+        def refresh(list_id):
+            run_command('ImportListSync', definitionId=list_id)
 
         def terminal_command(command_id):
             command = lid(f'/api/v1/command/{command_id}')
@@ -308,7 +332,7 @@ def run_integration(work, archive, from_github):
         report_file = reports / 'playlist-status.html'
         for index, mode in enumerate(('entireArtist', 'specificAlbum', 'none')):
             settings = dict(playlists=[LISTS[index], f'https://open.spotify.com/playlist/{LISTS[index]}'],
-                            navidromeUrl='http://navidrome:4533', username='sync', password=PASSWORD,
+                            navidromeUrl='http://fixture:8090', username='sync', password=PASSWORD,
                             reportOutputFolder='/reports/' if index == 1 else '/reports')
             definition = {**schema, 'name': 'Fixture ' + mode, 'shouldMonitor': mode, 'enableAutomaticAdd': False,
                           'rootFolderPath': '/music', 'qualityProfileId': quality, 'metadataProfileId': metadata,
@@ -340,14 +364,14 @@ def run_integration(work, archive, from_github):
         assert report.count('<strong>Pending</strong>') == 2
         assert report.count('<tr data-status="found">') == 2
         assert report.count('<details class="playlist"><summary>') == 3
-        assert report.index(TITLES[1]) < report.index(TITLES[0]), 'Track order differs from Spotify'
-        assert report.count(TITLES[0]) == 2, 'The report dropped a duplicate track'
+        assert report.index(SPOTIFY_TITLES[1]) < report.index(SPOTIFY_TITLES[0]), 'Track order differs from Spotify'
+        assert report.count(SPOTIFY_TITLES[0]) == 2, 'The report dropped a duplicate track'
         for list_id in ids[1:]:
             update_list(list_id, enabled=True)
             refresh(list_id)
         report = report_file.read_text(encoding='utf-8')
         assert report.count('<strong>Current</strong>') == 3
-        assert '<th scope="col">Lidarr release</th>' in report
+        assert '<th scope="col">Lidarr album</th>' in report
         assert 'Spotify release' not in report and 'Navidrome release' not in report
         assert f'<th scope="row">{TITLES[2]}</th><td>{ARTISTS[1]}</td><td>—</td><td>Found in Navidrome</td>' in report
         assert PASSWORD not in report
@@ -376,9 +400,10 @@ def run_integration(work, archive, from_github):
             if release is None:
                 return None
             assert not release['monitored'], release
-            return lid(f'/api/v1/track?albumReleaseId={release["id"]}')
+            tracks = lid(f'/api/v1/track?albumReleaseId={release["id"]}')
+            return (release, tracks) if tracks else None
 
-        alternate_tracks = wait_for(alternate_release_tracks, 'Lidarr alternate release track metadata')
+        alternate_release, alternate_tracks = wait_for(alternate_release_tracks, 'Lidarr alternate release track metadata')
         assert [(track['title'], track['trackFileId']) for track in alternate_tracks] == [(TITLES[4], 0)], alternate_tracks
         north = next(artist for artist in lid('/api/v1/artist') if artist['artistName'] == ARTISTS[0])
         assert all(track['title'] not in (TITLES[1], TITLES[4])
@@ -387,17 +412,18 @@ def run_integration(work, archive, from_github):
         report = report_file.read_text(encoding='utf-8')
         assert f'<tr data-status="missing-lidarr"><td>1</td><th scope="row">{TITLES[1]}</th>' in report
         alternate_album = albums_for(ARTISTS[0])[0]
-        alternate_label = f'{alternate_album} Alternate &#183; {alternate_album}'
-        alternate_row = f'<td>2</td><th scope="row">{TITLES[4]}</th><td>{ARTISTS[0]}</td>'
-        release_list = '<td><ul class="lidarr-releases"><li>'
-        assert f'<tr data-status="missing">{alternate_row}{release_list}{alternate_label}</li>' in report
+        alternate_label = alternate_album
+        alternate_row = f'<td>2</td><th scope="row">{SPOTIFY_TITLES[4]}</th><td>{ARTISTS[0]}</td>'
+        album_list = '<td><ul class="lidarr-albums"><li>'
+        no_file_status = 'Cataloged in Lidarr · No file imported · No Navidrome match'
+        assert f'<tr data-status="missing">{alternate_row}{album_list}{alternate_label}</li></ul></td><td>{no_file_status}</td>' in report
 
         lidarr_web_url = 'https://lidarr.example.test/tools/lidarr'
         alternate_link = f'<a href="{lidarr_web_url}/album/{mbid(alternate_album)}">{alternate_label}</a>'
         update_list(ids[0], lidarr_web_url=lidarr_web_url)
         refresh(ids[0])
         report = report_file.read_text(encoding='utf-8')
-        assert f'<tr data-status="missing">{alternate_row}{release_list}{alternate_link}</li>' in report
+        assert f'<tr data-status="missing">{alternate_row}{album_list}{alternate_link}</li>' in report
         print('Verified Lidarr catalog absence and the album link for an alternate release with no imported file.', flush=True)
 
         playlist = next(item for item in subsonic('getPlaylists', 'viewer')['playlists']['playlist']
@@ -422,8 +448,25 @@ def run_integration(work, archive, from_github):
         report = report_file.read_text(encoding='utf-8')
         assert '<strong>Stale</strong> · 2/4 found in Navidrome' in report and 'Spotify refresh failed.' in report
         assert report.count('<strong>Current</strong>') == 2
-        assert f'<tr data-status="missing">{alternate_row}{release_list}{alternate_link}</li>' in report
+        assert f'<tr data-status="missing">{alternate_row}{album_list}{alternate_link}</li>' in report
         (fixtures / 'break-spotify').unlink()
+
+        # Import into Lidarr first, keeping the Navidrome library unchanged until its next scan.
+        write_track(4, '/tmp/album-lookup.flac')
+        docker('cp', f'{nav}:/tmp/album-lookup.flac', str(fixtures / 'album-lookup.flac'))
+        flac = next(item['quality'] for item in lid('/api/v1/qualitydefinition') if item['quality']['name'] == 'FLAC')
+        alternate_track = alternate_tracks[0]
+        run_command('ManualImport', importMode='copy', files=[
+            dict(path='/test-certs/album-lookup.flac', artistId=north['id'], albumId=alternate_track['albumId'],
+                 albumReleaseId=alternate_release['id'], trackIds=[alternate_track['id']],
+                 quality=dict(quality=flac, revision=dict(version=1)))
+        ])
+        wait_for(lambda: lid(f'/api/v1/track/{alternate_track["id"]}')['trackFileId'], 'imported track file')
+        refresh(ids[0])
+        report = report_file.read_text(encoding='utf-8')
+        assert f'<tr data-status="lidarr-file">{alternate_row}{album_list}{alternate_link} ' in report
+        assert '<td>File in Lidarr · No Navidrome match</td>' in report
+
         add_track(1)
         add_track(4)
         scan_for(1, 4)
@@ -434,6 +477,7 @@ def run_integration(work, archive, from_github):
         assert '<strong>Current</strong> · 4/4 found in Navidrome' in report and '<strong>Stale</strong>' not in report
         assert f'<tr data-status="found">{alternate_row}<td>—</td><td>Found in Navidrome</td>' in report
         assert alternate_link not in report
+        print('Verified the imported-file status and Navidrome album fallback with empty song searches.', flush=True)
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
 
         # Background syncs can still replace the writable report while the settings change.
