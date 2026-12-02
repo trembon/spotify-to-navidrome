@@ -153,7 +153,14 @@ internal sealed class RecordingLookup(IPlaylistSource spotify, MusicBrainzClient
         catch (Exception ex) when (PlaylistRefresh.IsSourceFailure(ex))
         {
             _serviceFailed = true;
-            report($"MusicBrainz album lookup failed ({ex.GetType().Name}). Continuing this refresh with cached data.");
+            var reason = ex switch
+            {
+                HttpRequestException { StatusCode: { } status } => $"HTTP {(int)status}",
+                HttpRequestException request => request.HttpRequestError.ToString(),
+                OperationCanceledException => "request timed out",
+                _ => ex.GetType().Name
+            };
+            report($"MusicBrainz album lookup failed ({reason}). Continuing this refresh with cached data.");
             return null;
         }
     }

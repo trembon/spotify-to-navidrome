@@ -438,9 +438,11 @@ static void VerifyRecordingFallback(string directory, string playlistId)
         .Run([playlistId, secondPlaylist], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
     Sequence([firstUrl, secondUrl], expiredHandler.Requests);
 
-    VerifyLookupFailure(5, _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
-    VerifyLookupFailure(11, _ => new HttpResponseMessage(HttpStatusCode.TooManyRequests));
-    VerifyLookupFailure(12, _ => throw new TaskCanceledException("Simulated MusicBrainz timeout."));
+    VerifyLookupFailure(5, "HTTP 503", _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+    VerifyLookupFailure(11, "HTTP 429", _ => new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+    VerifyLookupFailure(12, "request timed out", _ => throw new TaskCanceledException("Simulated MusicBrainz timeout."));
+    VerifyLookupFailure(13, "NameResolutionError",
+        _ => throw new HttpRequestException(HttpRequestError.NameResolutionError, "Simulated DNS failure."));
 
     var ambiguousSource = new FakeSpotify(new PlaylistSnapshot(playlistId, "Ambiguous", [duet]))
     {
@@ -460,7 +462,7 @@ static void VerifyRecordingFallback(string directory, string playlistId)
     Equal(0, ordinaryHandler.Requests.Count);
     Sequence(["duet"], ordinaryNav.Playlist!.Entries!.Select(entry => entry.Id));
 
-    void VerifyLookupFailure(int storeId, Func<string, HttpResponseMessage> respond)
+    void VerifyLookupFailure(int storeId, string reason, Func<string, HttpResponseMessage> respond)
     {
         var failures = new List<string>();
         var failureStore = new SnapshotStore(directory, storeId);
@@ -468,7 +470,7 @@ static void VerifyRecordingFallback(string directory, string playlistId)
         using var failureHttp = new HttpClient(failureHandler);
         new PlaylistRefresh(derived, new FakeNavidrome(), failureStore, failures.Add, _ => catalog, new MusicBrainzClient(failureHttp))
             .Run([playlistId, secondPlaylist], MonitorMode.EntireArtist, false, "destination", "owner", "", true, .85);
-        Equal(1, failures.Count);
+        Sequence([$"MusicBrainz album lookup failed ({reason}). Continuing this refresh with cached data."], failures);
         Sequence([firstUrl], failureHandler.Requests);
         var failedState = failureStore.Read();
         Equal(0, failedState.MusicBrainzReleases.Count);
