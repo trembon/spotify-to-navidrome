@@ -38,7 +38,6 @@ public sealed class SpotifyNavidromeImportList(
         MaxResponseContentBufferSize = 10 * 1024 * 1024
     };
 
-    private static readonly SpotifyHtmlSource Spotify = new(DownloadSpotify);
     private static readonly MusicBrainzClient MusicBrainz = new(Http);
 
     public override string Name => "Spotify Playlist (Scraped)";
@@ -68,7 +67,7 @@ public sealed class SpotifyNavidromeImportList(
                 var owner = Settings.Username.Trim();
                 var client = new SubsonicClient(Http, uri, owner, Settings.Password);
                 var catalog = new LidarrPlaylistCatalog(artists, database);
-                var refresh = new PlaylistRefresh(Spotify, client, OpenStore(folders, Definition.Id),
+                var refresh = new PlaylistRefresh(CreateSpotifySource(), client, OpenStore(folders, Definition.Id),
                     message => _logger.Warn(message), ReadCatalog, MusicBrainz);
                 var monitor = ((ImportListDefinition)Definition).ShouldMonitor switch
                 {
@@ -109,7 +108,7 @@ public sealed class SpotifyNavidromeImportList(
             return;
         }
 
-        try { Spotify.ReadPlaylist(Settings.PlaylistIds[0]); }
+        try { CreateSpotifySource().ReadPlaylist(Settings.PlaylistIds[0]); }
         catch (Exception ex) when (PlaylistRefresh.IsSourceFailure(ex))
         {
             failures.Add(new ValidationFailure(nameof(Settings.Playlists),
@@ -129,10 +128,12 @@ public sealed class SpotifyNavidromeImportList(
     internal static SnapshotStore OpenStore(IAppFolderInfo folders, int id) =>
         new(Path.Combine(folders.AppDataFolder, "spotify-to-navidrome"), id);
 
+    private SpotifyHtmlSource CreateSpotifySource() => new(DownloadSpotify, Settings.AllowFirst100Tracks);
+
     private static string DownloadSpotify(Uri address)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, address);
-        request.Headers.UserAgent.ParseAdd("spotify-to-navidrome/0.1.7");
+        request.Headers.UserAgent.ParseAdd("spotify-to-navidrome/0.1.8");
         request.Headers.Accept.ParseAdd("text/html");
         request.Headers.AcceptLanguage.ParseAdd("en-US");
         using var response = Http.Send(request);

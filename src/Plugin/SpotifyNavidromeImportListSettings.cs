@@ -44,6 +44,10 @@ public sealed class SpotifyNavidromeImportListSettings : IImportListSettings
         HelpText = "Browser URL for Lidarr album links in the report. Include any reverse-proxy base path. Leave blank for plain text.")]
     public string LidarrWebUrl { get; set; } = "";
 
+    [FieldDefinition(11, Label = "Allow first 100 tracks of large playlists", Type = FieldType.Checkbox,
+        HelpText = "Use up to the first 100 playlist positions in Spotify order when Spotify only exposes part of a playlist.")]
+    public bool AllowFirst100Tracks { get; set; }
+
     internal Uri? LidarrWebUri => string.IsNullOrWhiteSpace(LidarrWebUrl) ? null : SubsonicClient.ServerUri(LidarrWebUrl);
 
     internal string[] PlaylistIds => (Playlists ?? []).Select(SpotifyHtmlSource.PlaylistId).OfType<string>()

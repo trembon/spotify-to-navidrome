@@ -107,10 +107,14 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
             index = LISTS.index(item)
             rows = [dict(uri=f'spotify:track:{TRACKS[i]}', title=SPOTIFY_TITLES[i],
                          subtitle=ARTISTS[ARTIST_FOR_TRACK[i]] + (',\u00a0Olivia Dean' if i == 4 else ''), duration=12000)
-                    for i in [[1, 4, 0, 0], [2], [3]][index]]
+                    for i in [[1, 4, 0, 0], [2] * 100, [3]][index]]
             entity = dict(uri=f'spotify:playlist:{item}', title=f'Fixture {index}', trackList=rows)
+            if index == 1 and Path('/fixture/short-large-playlist').exists():
+                entity.update(trackList=rows[:99], totalCount=282)
             payload = dict(props=dict(pageProps=dict(state=dict(data=dict(entity=entity)))))
             self.respond(f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(payload)}</script>')
+        elif path.path == f'/playlist/{LISTS[1]}':
+            self.respond('<meta name="music:song_count" content="282">')
         elif path.path == f'/track/{TRACKS[2]}':
             self.respond(f'<meta property="og:description" content="{ARTISTS[1]} · {albums_for(ARTISTS[1])[0]} · Song · 2020">'
                          '<meta name="music:album" content="https://open.spotify.com/album/HHHHHHHHHHHHHHHHHHHHHH">')
@@ -280,6 +284,8 @@ def run_integration(work, archive, from_github):
         assert report_field['label'] == 'Report Output Folder' and not report_field.get('value'), report_field
         lidarr_url_field = next(field for field in schema['fields'] if field['name'] == 'lidarrWebUrl')
         assert lidarr_url_field['label'] == 'Lidarr Web URL' and not lidarr_url_field.get('value'), lidarr_url_field
+        first_100_field = next(field for field in schema['fields'] if field['name'] == 'allowFirst100Tracks')
+        assert first_100_field['label'] == 'Allow first 100 tracks of large playlists' and not first_100_field.get('value')
         if from_github and archive is not None:
             with ZipFile(archive) as package:
                 for name in PLUGIN_FILES:
@@ -366,6 +372,14 @@ def run_integration(work, archive, from_github):
                           'shouldSearch': False, 'shouldMonitorExisting': False,
                           'fields': [{**field, 'value': settings.get(field['name'], field.get('value'))}
                                      for field in schema['fields']]}
+            if index == 1:
+                try:
+                    lid('/api/v1/importlist/test', definition)
+                except RuntimeError as error:
+                    assert 'HTTP 400' in str(error) and 'complete public playlist' in str(error), error
+                else:
+                    raise AssertionError('Accepted 100 of 282 tracks without opting in')
+                next(field for field in definition['fields'] if field['name'] == 'allowFirst100Tracks')['value'] = True
             lid('/api/v1/importlist/test', definition)
             if index == 0:
                 for url in ('/lidarr', 'ftp://lidarr.example.test', 'https://user:pass@lidarr.example.test',
@@ -401,6 +415,8 @@ def run_integration(work, archive, from_github):
         assert '<th scope="col">Lidarr album</th>' in report
         assert 'Spotify release' not in report and 'Navidrome release' not in report
         assert f'<th scope="row">{TITLES[2]}</th><td>{ARTISTS[1]}</td><td>—</td><td>Found in Navidrome</td>' in report
+        assert report.count(f'<th scope="row">{TITLES[2]}</th>') == 100
+        assert report.count('First 100 of 282 tracks') == 1
         assert PASSWORD not in report
         assert list(reports.iterdir()) == [report_file]
         print('Verified the shared HTML report, pending playlists, newly added artists, and alternate releases.', flush=True)
@@ -419,6 +435,24 @@ def run_integration(work, archive, from_github):
 
         wait_for(verify_monitoring, 'all three Lidarr monitor modes')
         print('Verified artist and album monitoring in all three modes.', flush=True)
+
+        large_playlist = next(item for item in subsonic('getPlaylists')['playlists']['playlist']
+                              if item['name'] == '[Spotify] Fixture 1')
+        assert '100/100 tracks available' in large_playlist['comment'] and 'First 100 of 282 tracks' in large_playlist['comment']
+        large_entries = subsonic('getPlaylist', id=large_playlist['id'])['playlist']['entry']
+        assert [song['title'] for song in large_entries] == [TITLES[2]] * 100
+
+        short_embed = fixtures / 'short-large-playlist'
+        short_embed.touch()
+        refresh(ids[1])
+        report = report_file.read_text(encoding='utf-8')
+        assert '<strong>Stale</strong> · 100/100 found in Navidrome' in report
+        assert report.count(f'<th scope="row">{TITLES[2]}</th>') == 100 and 'First 100 of 282 tracks' in report
+        assert subsonic('getPlaylist', id=large_playlist['id'])['playlist']['entry'] == large_entries
+        short_embed.unlink()
+        refresh(ids[1])
+        assert report_file.read_text(encoding='utf-8').count('<strong>Current</strong>') == 3
+        print('Verified the opt-in 100-track limit and retention after an incomplete Spotify response.', flush=True)
 
         def alternate_release_tracks():
             album = next(album for album in lid('/api/v1/album') if album['title'] == albums_for(ARTISTS[0])[0])

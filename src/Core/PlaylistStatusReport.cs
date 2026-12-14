@@ -77,6 +77,11 @@ public static class PlaylistStatusReport
             }
         }
 
+        if (snapshot?.TrackLimit is { } trackLimit)
+        {
+            writer.Write($" · {Html(trackLimit.Describe())}");
+        }
+
         writer.Write($". {failure}</span></span></summary>" +
             $"<p class=\"spotify-link\"><a href=\"{url}\" aria-label=\"Open {name} in Spotify\">Open in Spotify</a></p>");
         if (snapshot is not null)

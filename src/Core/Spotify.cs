@@ -7,7 +7,20 @@ namespace SpotifyNavidrome;
 
 public sealed record SpotifyTrack(string Id, string Title, string[] Artists, int DurationMs, string? Album = null,
     Guid? RecordingId = null);
-public sealed record PlaylistSnapshot(string Id, string Name, SpotifyTrack[] Tracks);
+public sealed record PlaylistSnapshot(string Id, string Name, SpotifyTrack[] Tracks)
+{
+    public PlaylistTrackLimit? TrackLimit { get; init; }
+}
+
+public sealed record PlaylistTrackLimit(int? TotalTracks)
+{
+    internal const int MaximumTracks = 100;
+
+    internal string Describe() => TotalTracks is { } total
+        ? $"First {MaximumTracks} of {total} tracks"
+        : $"First {MaximumTracks} tracks · total unknown";
+}
+
 public sealed record SpotifyAlbumPosition(string AlbumUrl, int TrackNumber, int? DiscNumber);
 
 public interface IPlaylistSource
@@ -17,7 +30,7 @@ public interface IPlaylistSource
     SpotifyAlbumPosition? ReadAlbumPosition(string trackId);
 }
 
-public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSource
+public sealed class SpotifyHtmlSource(Func<Uri, string> download, bool allowFirst100Tracks = false) : IPlaylistSource
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
     private static readonly Regex IdPattern = new(@"\A[A-Za-z0-9]{22}\z", RegexOptions.CultureInvariant, RegexTimeout);
@@ -55,7 +68,7 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
         }
 
         return ParsePlaylist(id, download(new Uri($"https://open.spotify.com/embed/playlist/{id}")), () =>
-            ReadPageTrackCount(download(new Uri(PlaylistUrl(id)))));
+            ReadPageTrackCount(download(new Uri(PlaylistUrl(id)))), allowFirst100Tracks);
     }
 
     public string? ReadAlbum(string trackId) => IdPattern.IsMatch(trackId)
@@ -64,7 +77,8 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
     public SpotifyAlbumPosition? ReadAlbumPosition(string trackId) => IdPattern.IsMatch(trackId)
         ? ParseAlbumPosition(download(new Uri($"https://open.spotify.com/track/{trackId}"))) : null;
 
-    public static PlaylistSnapshot ParsePlaylist(string id, string html, Func<int?>? readPageTrackCount = null)
+    public static PlaylistSnapshot ParsePlaylist(string id, string html, Func<int?>? readPageTrackCount = null,
+        bool allowFirst100Tracks = false)
     {
         var script = Scripts.Matches(html).FirstOrDefault(tag => Attribute(tag, "id") == "__NEXT_DATA__");
         if (script is null)
@@ -87,27 +101,41 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
             throw new InvalidDataException("Spotify returned an empty or unexpected playlist.");
         }
 
-        foreach (var countName in new[] { "total", "totalCount", "trackCount", "totalTracks" })
-        {
-            if (ReadNumber(entity, countName) > tracks.GetArrayLength())
-            {
-                throw new InvalidDataException("Spotify returned only part of the playlist.");
-            }
-        }
-
-        if (Property(entity, "hasMore").ValueKind == JsonValueKind.True)
+        var rowCount = tracks.GetArrayLength();
+        var embedTotal = new[] { "total", "totalCount", "trackCount", "totalTracks" }.Max(key => ReadNumber(entity, key));
+        var embedIsIncomplete = embedTotal > rowCount || Property(entity, "hasMore").ValueKind == JsonValueKind.True;
+        if (embedIsIncomplete && (!allowFirst100Tracks || rowCount < PlaylistTrackLimit.MaximumTracks))
         {
             throw new InvalidDataException("Spotify returned only part of the playlist.");
         }
 
-        // The embed returns at most 100 rows in the public pages sampled for v0.1.0.
-        if (tracks.GetArrayLength() >= 100 && readPageTrackCount?.Invoke() != tracks.GetArrayLength())
+        PlaylistTrackLimit? trackLimit = null;
+        if (rowCount >= PlaylistTrackLimit.MaximumTracks)
         {
-            throw new InvalidDataException("Could not verify the full Spotify playlist at the embed track limit.");
+            if (allowFirst100Tracks)
+            {
+                var pageTotal = TryReadPageTrackCount(readPageTrackCount);
+                if (pageTotal < rowCount)
+                {
+                    throw new InvalidDataException("Spotify playlist counts disagree.");
+                }
+
+                var reportedTotal = Math.Max(embedTotal, pageTotal ?? 0);
+                if (rowCount > PlaylistTrackLimit.MaximumTracks || embedIsIncomplete || pageTotal != rowCount)
+                {
+                    var total = reportedTotal > rowCount ? reportedTotal : embedIsIncomplete ? null : pageTotal;
+                    trackLimit = new PlaylistTrackLimit(total);
+                }
+            }
+            else if (readPageTrackCount?.Invoke() != rowCount)
+            {
+                throw new InvalidDataException("Could not verify the full Spotify playlist at the embed track limit.");
+            }
         }
 
         var result = new List<SpotifyTrack>();
-        foreach (var track in tracks.EnumerateArray())
+        var positions = allowFirst100Tracks ? Math.Min(rowCount, PlaylistTrackLimit.MaximumTracks) : rowCount;
+        foreach (var track in tracks.EnumerateArray().Take(positions))
         {
             var uri = ReadText(track, "uri") ?? "";
             if (uri.StartsWith("spotify:episode:", StringComparison.Ordinal))
@@ -133,7 +161,7 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
             throw new InvalidDataException("Spotify returned no music tracks.");
         }
 
-        return new PlaylistSnapshot(id, name, result.ToArray());
+        return new PlaylistSnapshot(id, name, result.ToArray()) { TrackLimit = trackLimit };
     }
 
     public static string? ParseTrackAlbum(string html)
@@ -178,6 +206,12 @@ public sealed class SpotifyHtmlSource(Func<Uri, string> download) : IPlaylistSou
 
         return int.TryParse(rawDisc, NumberStyles.None, CultureInfo.InvariantCulture, out var disc) && disc > 0
             ? new SpotifyAlbumPosition($"https://open.spotify.com{album.AbsolutePath}", track, disc) : null;
+    }
+
+    private static int? TryReadPageTrackCount(Func<int?>? readPageTrackCount)
+    {
+        try { return readPageTrackCount?.Invoke(); }
+        catch (Exception ex) when (PlaylistRefresh.IsSourceFailure(ex)) { return null; }
     }
 
     private static int? ReadPageTrackCount(string html)

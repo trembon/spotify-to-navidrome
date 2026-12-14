@@ -18,11 +18,15 @@ Equal(null, SpotifyHtmlSource.PlaylistId($"https://open.spotify.com.example.org/
 Equal(null, SpotifyHtmlSource.PlaylistId($"https://other@open.spotify.com/playlist/{listId}"));
 
 var row = new { uri = $"spotify:track:{trackId}", title = "First Track", subtitle = "Earth, Wind & Fire,\u00a0Guest", duration = 210000 };
-string Html(int count) => "<script type='application/json' id='__NEXT_DATA__'>" + JsonSerializer.Serialize(new
+string Html(int count, int? total = null, bool hasMore = false) => "<script type='application/json' id='__NEXT_DATA__'>" + JsonSerializer.Serialize(new
 {
     props = new { pageProps = new { state = new { data = new
     {
-        entity = new { uri = $"spotify:playlist:{listId}", title = "Playlist", trackList = Enumerable.Repeat(row, count) }
+        entity = new
+        {
+            uri = $"spotify:playlist:{listId}", title = "Playlist", totalCount = total, hasMore,
+            trackList = Enumerable.Range(1, count).Select(position => row with { title = $"Track {position}" })
+        }
     } } } }
 }) + "</script>";
 
@@ -32,9 +36,27 @@ Sequence(["Earth, Wind & Fire", "Guest"], parsed.Tracks[0].Artists);
 Equal(trackId, parsed.Tracks[1].Id);
 Equal(100, SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => 100).Tracks.Length);
 Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => 109));
+Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => 282));
 Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(100)));
 Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(0)));
 Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, "blocked"));
+Equal(null, SpotifyHtmlSource.ParsePlaylist(listId, Html(2), allowFirst100Tracks: true).TrackLimit);
+Equal(null, SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => 100, allowFirst100Tracks: true).TrackLimit);
+var limited = SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => 282, allowFirst100Tracks: true);
+Equal(new PlaylistTrackLimit(282), limited.TrackLimit);
+Sequence(Enumerable.Range(1, 100).Select(position => $"Track {position}").ToArray(), limited.Tracks.Select(item => item.Title));
+var oversized = SpotifyHtmlSource.ParsePlaylist(listId, Html(101, total: 282), allowFirst100Tracks: true);
+Equal(limited.TrackLimit, oversized.TrackLimit);
+Sequence(limited.Tracks.Select(item => item.Title).ToArray(), oversized.Tracks.Select(item => item.Title));
+Equal(new PlaylistTrackLimit(null),
+    SpotifyHtmlSource.ParsePlaylist(listId, Html(100, total: 100), allowFirst100Tracks: true).TrackLimit);
+Equal(new PlaylistTrackLimit(null),
+    SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => throw new HttpRequestException(), allowFirst100Tracks: true).TrackLimit);
+Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(100), () => 99, allowFirst100Tracks: true));
+Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(99, total: 282), allowFirst100Tracks: true));
+Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(99, hasMore: true), allowFirst100Tracks: true));
+Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, Html(0), allowFirst100Tracks: true));
+Throws<InvalidDataException>(() => SpotifyHtmlSource.ParsePlaylist(listId, "blocked", allowFirst100Tracks: true));
 Equal("Rock & Roll", SpotifyHtmlSource.ParseTrackAlbum("""
     <meta content="Artist · Rock &amp; Roll · Song · 2026" property="og:description">
     <meta name="music:album" content="https://open.spotify.com/album/DDDDDDDDDDDDDDDDDDDDDD">

@@ -235,6 +235,11 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
 
         var syncedAt = DateTimeOffset.UtcNow;
         var comment = $"{SpotifyHtmlSource.PlaylistUrl(snapshot.Id)} · {songs.Count}/{snapshot.Tracks.Length} tracks available · last sync {syncedAt:yyyy-MM-dd HH:mm} UTC";
+        if (snapshot.TrackLimit is { } trackLimit)
+        {
+            comment += $" · {trackLimit.Describe()}";
+        }
+
         if (songs.Count == 0 && existing?.Entries is { Length: > 0 })
         {
             comment += " · Previous tracks retained";
