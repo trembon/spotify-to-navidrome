@@ -1,12 +1,15 @@
 """Exercise the packaged plugin against disposable Lidarr and Navidrome containers."""
 
 import argparse
+from contextlib import closing
 import functools
 import http.server
+import html
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -21,6 +24,8 @@ from zipfile import ZipFile
 
 LIDARR = ('docker.io/linuxserver/lidarr:nightly-4.0.0.5236-ls228'
           '@sha256:656a4d008a9a60ba32aba95c85b0fd19a06af8e2680f6748ef693956aa84ae33')
+LIDARR_5294 = ('docker.io/linuxserver/lidarr:nightly-4.0.0.5294-ls234'
+               '@sha256:b3ba6db370fe5cfc5c96767368084894e4dea1cf092b67bd57d44a9661fa9518')
 NAVIDROME = ('docker.io/deluan/navidrome:0.64.2'
              '@sha256:38dc2727bfcfd5ede290f8ada114fc90368146f265ae4701ddddbcbe2a44ee52')
 PYTHON = ('docker.io/library/python:3.12-alpine'
@@ -28,6 +33,7 @@ PYTHON = ('docker.io/library/python:3.12-alpine'
 REPOSITORY = 'https://github.com/trembon/spotify-to-navidrome'
 PASSWORD = 'disposable-integration-test'
 ARTISTS = ['Fixture North', 'Fixture South', 'Fixture East']
+EXTRA = ['Wham!', 'Magnus Uggla', 'Fixture West', 'Unavailable Artist', 'Native Failure']
 TITLES = ['Iron Man', 'Quiet Horizon', 'Open Trail', 'Blue Bridge', 'Rein Me In']
 SPOTIFY_TITLES = ['Iron Man - 2012 - Remaster', *TITLES[1:4], 'Rein Me In (with Olivia Dean)']
 LISTS = ['A' * 22, 'B' * 22, 'C' * 22]
@@ -45,6 +51,12 @@ def mbid(name):
 
 
 def albums_for(artist):
+    if artist == 'Wham!':
+        return ['Last Christmas', 'Make It Big']
+    if artist == 'Magnus Uggla':
+        return ['Århundradets jul', 'Other Christmas Album']
+    if artist == 'Fixture West':
+        return ['West One', 'West Two', 'West Three']
     first = 'People Watching' if artist == ARTISTS[0] else f'{artist} First Album'
     return [first, f'{artist} Second Album']
 
@@ -68,6 +80,8 @@ def release_resource(artist, name, titles):
 def album_resource(artist, album, include_release=False):
     data = dict(id=mbid(album), title=album, artistId=mbid(artist), type='Album', secondaryTypes=[],
                 releaseStatuses=['Official'], releaseDate='2020-01-01T00:00:00Z', oldIds=[], images=[], links=[], genres=[])
+    if album == 'Last Christmas':
+        data['type'] = 'Single'
     if include_release:
         data['artists'] = [artist_resource(artist)]
         titles = [album + ' Track']
@@ -108,6 +122,22 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
             rows = [dict(uri=f'spotify:track:{TRACKS[i]}', title=SPOTIFY_TITLES[i],
                          subtitle=ARTISTS[ARTIST_FOR_TRACK[i]] + (',\u00a0Olivia Dean' if i == 4 else ''), duration=12000)
                     for i in [[1, 4, 0, 0], [2] * 100, [3]][index]]
+            if Path('/fixture/resilience').exists():
+                if index == 1:
+                    rows = rows[:1]
+                    for n, (artist, album) in enumerate([(EXTRA[0], 'Last Christmas'), (EXTRA[1], 'Århundradets jul'),
+                                                        (EXTRA[2], 'West One'), (EXTRA[2], 'West Two')]):
+                        rows.append(dict(uri=f'spotify:track:{n:022}', title=album, subtitle=artist,
+                                         albumName=album, duration=12000))
+                    if Path('/fixture/second-single').exists():
+                        rows[1]['albumName'] = 'Make It Big'
+                        rows[1]['title'] = 'Another track'
+                        rows[1]['uri'] = 'spotify:track:' + 'Y' * 22
+                    if Path('/fixture/native-failure').exists():
+                        rows.append(dict(uri='spotify:track:' + 'N' * 22, title='Native', subtitle=EXTRA[4],
+                                         albumName=albums_for(EXTRA[4])[0], duration=12000))
+                if index == 2:
+                    rows.append(dict(uri='spotify:track:' + 'U' * 22, title='Unavailable', subtitle=EXTRA[3], duration=12000))
             entity = dict(uri=f'spotify:playlist:{item}', title=f'Fixture {index}', trackList=rows)
             if index == 1 and Path('/fixture/short-large-playlist').exists():
                 entity.update(trackList=rows[:99], totalCount=282)
@@ -133,15 +163,23 @@ class Fixtures(http.server.BaseHTTPRequestHandler):
         elif path.path == '/metadata/search':
             query = parse_qs(path.query)
             term = query['query'][0]
+            with Path('/fixture/searches').open('a', encoding='utf-8') as calls:
+                calls.write(json.dumps(query) + '\n')
+            if term in ('århundradets jul', 'unavailable artist') and Path('/fixture/outage').exists():
+                self.respond({'error': 'Temporary metadata failure'}, 500)
+                return
             if query['type'] == ['artist']:
-                self.respond([artist_resource(artist) for artist in ARTISTS if artist.lower() == term])
+                self.respond([artist_resource(artist) for artist in ARTISTS + EXTRA if artist.lower() == term])
             else:
-                self.respond([album_resource(artist, album, include_release=True) for artist in ARTISTS
+                self.respond([album_resource(artist, album, include_release=True) for artist in ARTISTS + EXTRA
                               for album in albums_for(artist) if album.lower() == term])
         elif path.path.startswith('/metadata/artist/'):
-            self.respond(next(artist_resource(artist, include_albums=True) for artist in ARTISTS if mbid(artist) == item))
+            if item == mbid(EXTRA[4]) and Path('/fixture/native-failure').exists():
+                self.respond({'error': 'Native add failed'}, 500)
+                return
+            self.respond(next(artist_resource(artist, include_albums=True) for artist in ARTISTS + EXTRA if mbid(artist) == item))
         elif path.path.startswith('/metadata/album/'):
-            self.respond(next(album_resource(artist, album, include_release=True) for artist in ARTISTS
+            self.respond(next(album_resource(artist, album, include_release=True) for artist in ARTISTS + EXTRA
                               for album in albums_for(artist) if mbid(album) == item))
         elif path.path.startswith('/metadata/recent/'):
             self.respond(dict(limited=True, items=[]))
@@ -213,7 +251,7 @@ def mount(directory, destination):
     return '--mount', f'type=bind,src={directory},dst={destination}'
 
 
-def run_integration(work, archive, from_github):
+def run_integration(work, archive, from_github, compatibility):
     suffix = uuid.uuid4().hex[:10]
     network = 'spotify-navidrome-test-' + suffix
     lidarr, nav, fixture = (network + '-' + service for service in ('lidarr', 'navidrome', 'fixture'))
@@ -250,7 +288,8 @@ def run_integration(work, archive, from_github):
         ownership = ['-e', f'PUID={os.getuid()}', '-e', f'PGID={os.getgid()}'] if hasattr(os, 'getuid') else []
         docker('run', '-d', '--name', lidarr, '--network', network, '-p', '127.0.0.1::8686', *ownership,
                *mount(lidarr_config, '/config'), *mount(library, '/music'), *mount(fixtures, '/test-certs'), *mount(reports, '/reports'),
-               '--mount', f'type=bind,src={read_only_reports},dst=/reports-readonly,readonly', LIDARR, capture=True)
+               '--mount', f'type=bind,src={read_only_reports},dst=/reports-readonly,readonly',
+               LIDARR_5294 if compatibility else LIDARR, capture=True)
 
         lid = functools.partial(api, server_url(lidarr, 8686), {'X-Api-Key': key})
         nav_url = server_url(nav, 4533)
@@ -261,10 +300,11 @@ def run_integration(work, archive, from_github):
                          if item.get('implementation') == 'SpotifyNavidromeImportList'), None)
 
         status = wait_for(lambda: lid('/api/v1/system/status'), 'pinned Lidarr startup')
-        assert status['version'] == '4.0.0.5236', status['version']
-        assert status['runtimeVersion'] == '10.0.15', status['runtimeVersion']
-        assert status['databaseVersion'] == '3.53.4', status['databaseVersion']
-        print('Verified Lidarr 4.0.0.5236, runtime 10.0.15, SQLite 3.53.4.', flush=True)
+        assert status['version'] == ('4.0.0.5294' if compatibility else '4.0.0.5236'), status['version']
+        if not compatibility:
+            assert status['runtimeVersion'] == '10.0.15', status['runtimeVersion']
+            assert status['databaseVersion'] == '3.53.4', status['databaseVersion']
+        print('Verified Lidarr', status['version'], status['runtimeVersion'], status['databaseVersion'], flush=True)
         docker('exec', lidarr, 'sh', '-c',
                'cp /test-certs/ca.crt /usr/local/share/ca-certificates/spotify-fixture.crt && update-ca-certificates', capture=True)
 
@@ -297,7 +337,10 @@ def run_integration(work, archive, from_github):
         config['metadataSource'] = 'http://fixture:8090/metadata'
         lid('/api/v1/config/metadataprovider', config, 'PUT')
         quality = lid('/api/v1/qualityprofile')[0]['id']
-        metadata = next(item['id'] for item in lid('/api/v1/metadataprofile') if item['name'] == 'Standard')
+        profile = next(item for item in lid('/api/v1/metadataprofile') if item['name'] == 'Standard')
+        metadata = profile['id']
+        next(kind for kind in profile['primaryAlbumTypes'] if kind['albumType']['name'] == 'Single')['allowed'] = True
+        lid(f'/api/v1/metadataprofile/{metadata}', profile, 'PUT')
         lid('/api/v1/rootfolder', dict(name='Library', path='/music', defaultQualityProfileId=quality,
                                      defaultMetadataProfileId=metadata, defaultTags=[]))
 
@@ -365,11 +408,13 @@ def run_integration(work, archive, from_github):
         report_file = reports / 'playlist-status.html'
         for index, mode in enumerate(('entireArtist', 'specificAlbum', 'none')):
             settings = dict(playlists=[LISTS[index], f'https://open.spotify.com/playlist/{LISTS[index]}'],
-                            navidromeUrl='http://fixture:8090', username='sync', password=PASSWORD,
+                            navidromeUrl='http://fixture:8090' if index == 0 else 'http://navidrome:4533', username='sync', password=PASSWORD,
                             reportOutputFolder='/reports/' if index == 1 else '/reports')
+            if index == 1:
+                settings['warnAboutMissingTracks'] = False
             definition = {**schema, 'name': 'Fixture ' + mode, 'shouldMonitor': mode, 'enableAutomaticAdd': False,
                           'rootFolderPath': '/music', 'qualityProfileId': quality, 'metadataProfileId': metadata,
-                          'shouldSearch': False, 'shouldMonitorExisting': False,
+                          'shouldSearch': False, 'shouldMonitorExisting': index == 1,
                           'fields': [{**field, 'value': settings.get(field['name'], field.get('value'))}
                                      for field in schema['fields']]}
             if index == 1:
@@ -552,6 +597,65 @@ def run_integration(work, archive, from_github):
         print('Verified the imported duet and selected its recording over the solo with one MusicBrainz request.', flush=True)
         print('Verified visibility to a second user, stable ID, duplicate order, failure retention, and recovery.', flush=True)
 
+        # Age only our disposable lists so the scheduled command fetches all three together.
+        (fixtures / 'resilience').touch()
+        (fixtures / 'outage').touch()
+        # Stop the host before editing the bind-mounted SQLite file (including on Docker Desktop).
+        docker('stop', lidarr, capture=True)
+        with closing(sqlite3.connect(lidarr_config / 'lidarr.db')) as db, db:
+            db.execute('UPDATE ImportListStatus SET LastInfoSync = NULL WHERE ProviderId IN (?,?,?)', ids)
+        docker('start', lidarr, capture=True)
+        lid = functools.partial(api, server_url(lidarr, 8686), {'X-Api-Key': key})
+        wait_for(provider_schema, 'plugin registration before shared command')
+        run_command('ImportListSync')
+
+        def monitoring(name):
+            artist = next((a for a in lid('/api/v1/artist') if a['artistName'] == name), None)
+            if not artist:
+                return {}
+            return {album['title']: album['monitored'] for album in lid('/api/v1/album?artistId=' + str(artist['id']))}
+
+        def read_report():
+            return report_file.read_text(encoding='utf-8')
+
+        wait_for(lambda: 'Lookup failed · Århundradets jul' in html.unescape(read_report()) and
+                 read_report().count('data-import="Failed"') == 2, 'isolated artist and album failures')
+        assert '1/5 found in Navidrome' in read_report() and '1/2 found in Navidrome' in read_report()
+        assert 'Navidrome sync failed.' not in read_report()
+        assert 'Shared Lidarr import batch failed' not in read_report()
+        wait_for(lambda: monitoring('Wham!') == {'Last Christmas': True, 'Make It Big': False}, 'specific single')
+        wait_for(lambda: monitoring('Fixture West') == {'West One': True, 'West Two': True, 'West Three': False},
+                 'two requested albums after a failed lookup')
+        assert not monitoring('Magnus Uggla') and not monitoring('Unavailable Artist')
+        searches = [json.loads(line) for line in (fixtures / 'searches').read_text().splitlines()]
+        assert [q['artist'] for q in searches if q['query'] == ['last christmas']] == [['wham!']], searches
+        for term in ('århundradets jul', 'unavailable artist'):
+            assert sum(q['query'] == [term] for q in searches) == 2, searches
+        wait_for(lambda: any('unresolved Lidarr lookups' in row['message'] for row in health()), 'lookup health warning')
+        (fixtures / 'outage').unlink()
+        refresh(ids[1])
+        refresh(ids[2])
+        wait_for(lambda: monitoring('Magnus Uggla').get('Århundradets jul') and
+                 monitoring('Unavailable Artist').get('Unavailable Artist First Album') is False, 'retry on refresh')
+        wait_for(lambda: all('unresolved Lidarr lookups' not in row['message'] for row in health()), 'lookup recovery')
+        assert 'data-import="Failed"' not in read_report() and 'data-import="Existing"' in read_report()
+        assert monitoring('Wham!') == {'Last Christmas': True, 'Make It Big': False}
+        print('Verified shared batch isolation, retry, monitoring, lookup counts and recovery.', flush=True)
+
+        (fixtures / 'second-single').touch()
+        refresh(ids[1])
+        wait_for(lambda: monitoring('Wham!') == {'Last Christmas': True, 'Make It Big': True},
+                 'previously monitored single retained after playlist change')
+        (fixtures / 'native-failure').touch()
+        command = lid('/api/v1/command', dict(name='ImportListSync', definitionId=ids[1]))
+        finished = wait_for(lambda: terminal_command(command['id']), 'native command failure')
+        assert finished['status'] == 'failed', finished
+        wait_for(lambda: read_report().count('Lidarr list import failed.') == 1, 'failed command in report')
+        (fixtures / 'native-failure').unlink()
+        refresh(ids[1])
+        wait_for(lambda: 'Lidarr list import failed.' not in read_report(), 'cleared command warning')
+        print('Verified reporting of a failure during native addition.', flush=True)
+
         # Background syncs can still replace the writable report while the settings change.
         protected_report = read_only_reports / report_file.name
         previous_report = report_file.read_bytes()
@@ -574,6 +678,7 @@ def run_integration(work, archive, from_github):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serve', action='store_true')
+    parser.add_argument('--lidarr-5294', action='store_true', help='Test against Lidarr 4.0.0.5294.')
     parser.add_argument('--from-github', action='store_true')
     parser.add_argument('--archive', type=Path, help='Install this ZIP locally or compare it with the GitHub install.')
     args = parser.parse_args()
@@ -586,4 +691,4 @@ if __name__ == '__main__':
         artifacts = Path('.artifacts').resolve()
         artifacts.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='integration-', dir=artifacts) as work:
-            run_integration(Path(work), args.archive, args.from_github)
+            run_integration(Path(work), args.archive, args.from_github, args.lidarr_5294)

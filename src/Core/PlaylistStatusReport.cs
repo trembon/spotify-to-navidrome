@@ -5,7 +5,7 @@ using System.Text;
 namespace SpotifyNavidrome;
 
 public sealed record ReportPlaylist(string ListName, string PlaylistId, PlaylistState? State, DestinationState? Destination,
-    Uri? LidarrWebUri = null);
+    Uri? LidarrWebUri = null, string? CommandFailure = null);
 
 public static class PlaylistStatusReport
 {
@@ -66,7 +66,7 @@ public static class PlaylistStatusReport
         {
             var found = success.Snapshot.Tracks.Count(track => success.MatchedAlbums.ContainsKey(track.Id));
             var time = success.SyncedAt.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
-            writer.Write($" · {found}/{success.Snapshot.Tracks.Length} found in Navidrome · Last successful sync {time}");
+            writer.Write($" · {found}/{success.Snapshot.Tracks.Length} found in Navidrome · Last successful Navidrome sync {time}");
         }
         else
         {
@@ -82,18 +82,33 @@ public static class PlaylistStatusReport
             writer.Write($" · {Html(trackLimit.Describe())}");
         }
 
-        writer.Write($". {failure}</span></span></summary>" +
+        var imports = playlist.State?.Imports;
+        var failed = imports?.Values.SelectMany(items => items).Where(item => ImportLookup.IsFailure(item.Status))
+            .Distinct().Count() ?? 0;
+        writer.Write($". {failure}</span>");
+        if (imports?.Count > 0) writer.Write($"<span>Lidarr import · {failed} unresolved lookups</span>");
+        if (playlist.CommandFailure is { } error) writer.Write($"<strong>{Html(error)} Check Lidarr logs.</strong>");
+        writer.Write("</span></summary>" +
             $"<p class=\"spotify-link\"><a href=\"{url}\" aria-label=\"Open {name} in Spotify\">Open in Spotify</a></p>");
         if (snapshot is not null)
         {
             writer.Write("<div class=\"table\"><table aria-label=\"" + name + " tracks\">" +
                 "<thead><tr><th scope=\"col\">#</th><th scope=\"col\">Track</th><th scope=\"col\">Artist</th>" +
-                "<th scope=\"col\">Lidarr album</th><th scope=\"col\">Status</th></tr></thead><tbody>");
-            for (var index = 0; index < snapshot.Tracks.Length; index++)
+                "<th scope=\"col\">Lidarr album</th><th scope=\"col\">Status</th><th scope=\"col\">Lidarr import</th></tr></thead><tbody>");
+            // Keep the last successful Navidrome rows, but expose lookups for newly requested tracks too.
+            var rows = snapshot.Tracks;
+            if (destination?.RefreshFailure == PlaylistRefreshFailure.Navidrome && success is not null &&
+                playlist.State?.Snapshot is { } latest)
             {
-                var track = snapshot.Tracks[index];
-                (string status, LidarrAlbumMatch[] albums) = success is null ? ("pending", [])
-                    : success.MatchedAlbums.ContainsKey(track.Id) ? ("found", [])
+                var previous = rows.Select(track => track.Id).ToHashSet(StringComparer.Ordinal);
+                rows = [.. rows, .. latest.Tracks.Where(track => !previous.Contains(track.Id))];
+            }
+            for (var index = 0; index < rows.Length; index++)
+            {
+                var track = rows[index];
+                var pending = success is null || index >= snapshot.Tracks.Length;
+                (string status, LidarrAlbumMatch[] albums) = pending ? ("pending", [])
+                    : success!.MatchedAlbums.ContainsKey(track.Id) ? ("found", [])
                     : FindLidarrAlbums(track, catalog);
                 var label = status switch
                 {
@@ -104,16 +119,45 @@ public static class PlaylistStatusReport
                     "unmatched" => "No match",
                     _ => "Pending"
                 };
-                writer.Write($"<tr data-status=\"{status}\"><td>{index + 1}</td><th scope=\"row\">{Html(track.Title)}</th>" +
+                var position = index < snapshot.Tracks.Length ? (index + 1).ToString(CultureInfo.InvariantCulture) : "New";
+                writer.Write($"<tr data-status=\"{status}\"><td>{position}</td><th scope=\"row\">{Html(track.Title)}</th>" +
                     $"<td>{Html(string.Join(", ", track.Artists))}</td><td>");
                 WriteAlbums(writer, albums, playlist.LidarrWebUri);
-                writer.Write($"</td><td>{label}</td></tr>");
+                writer.Write($"</td><td>{label}</td>");
+                WriteImports(writer, imports?.GetValueOrDefault(track.Id));
+                writer.Write("</tr>");
             }
 
             writer.Write("</tbody></table></div>");
         }
 
         writer.WriteLine("</details>");
+    }
+
+    private static void WriteImports(TextWriter writer, ImportLookup[]? items)
+    {
+        if (items is not { Length: > 0 }) items = [new("", null, LookupStatus.Pending)];
+        var keys = string.Join(" ", items.Select(item => item.Status));
+        writer.Write($"<td data-import=\"{keys}\">");
+        foreach (var item in items)
+        {
+            var label = item.Status switch
+            {
+                LookupStatus.Existing => "Already in Lidarr",
+                LookupStatus.Resolved => "Resolved",
+                LookupStatus.AlbumUnknown => "Album unknown",
+                LookupStatus.AlbumNotFound => "Album not found",
+                LookupStatus.ArtistNotFound => "Artist not found",
+                LookupStatus.Failed => "Lookup failed",
+                _ => "Pending"
+            };
+            writer.Write("<div>");
+            if (items.Length > 1) writer.Write($"{Html(item.Artist)} · ");
+            writer.Write(label);
+            if (ImportLookup.IsFailure(item.Status) && item.Album is not null) writer.Write($" · {Html(item.Album)}");
+            writer.Write("</div>");
+        }
+        writer.Write("</td>");
     }
 
     private static (string Status, LidarrAlbumMatch[] Albums) FindLidarrAlbums(
@@ -212,6 +256,8 @@ public static class PlaylistStatusReport
         <body>
         <main>
         <h1>Spotify playlist status</h1>
+        <p>Current and Stale describe the Navidrome sync. Resolved means metadata was submitted to Lidarr.
+          Check the library to confirm an addition.</p>
         <div id="filters" class="filters" hidden>
           <label>Search tracks <input id="search" type="search"></label>
           <label>Status <select id="status">
@@ -223,6 +269,16 @@ public static class PlaylistStatusReport
             <option value="unmatched">No match</option>
             <option value="pending">Pending</option>
           </select></label>
+          <label>Lidarr import <select id="import-status">
+            <option value="">All lookups</option>
+            <option value="Existing">Already in Lidarr</option>
+            <option value="Resolved">Resolved</option>
+            <option value="AlbumUnknown">Album unknown</option>
+            <option value="AlbumNotFound">Album not found</option>
+            <option value="ArtistNotFound">Artist not found</option>
+            <option value="Failed">Lookup failed</option>
+            <option value="Pending">Pending</option>
+          </select></label>
           <output id="count" aria-live="polite"></output>
         </div>
         """;
@@ -232,6 +288,7 @@ public static class PlaylistStatusReport
         <script>
           const search = document.getElementById('search');
           const statusFilter = document.getElementById('status');
+          const importFilter = document.getElementById('import-status');
           const count = document.getElementById('count');
           const playlists = [...document.querySelectorAll('details.playlist')].map(element => ({
             element,
@@ -243,7 +300,8 @@ public static class PlaylistStatusReport
           function filterTracks() {
             const query = search.value.trim().toLocaleLowerCase();
             const status = statusFilter.value;
-            const filtering = query !== '' || status !== '';
+            const lookup = importFilter.value;
+            const filtering = query !== '' || status !== '' || lookup !== '';
             let matches = 0;
             for (const playlist of playlists) {
               if (filtering && !wasFiltering) playlist.wasOpen = playlist.element.open;
@@ -251,6 +309,7 @@ public static class PlaylistStatusReport
               let playlistMatches = 0;
               for (const row of playlist.rows) {
                 row.hidden = (status !== '' && row.dataset.status !== status) ||
+                  (lookup !== '' && !row.lastElementChild.dataset.import.split(' ').includes(lookup)) ||
                   (query !== '' && !row.textContent.toLocaleLowerCase().includes(query));
                 if (!row.hidden) playlistMatches++;
               }
@@ -268,6 +327,7 @@ public static class PlaylistStatusReport
           }
           search.addEventListener('input', filterTracks);
           statusFilter.addEventListener('change', filterTracks);
+          importFilter.addEventListener('change', filterTracks);
           document.getElementById('filters').hidden = total === 0;
           filterTracks();
         </script>

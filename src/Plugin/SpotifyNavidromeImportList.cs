@@ -9,6 +9,7 @@ using NzbDrone.Core.Configuration;
 using NzbDrone.Core.Datastore;
 using NzbDrone.Core.ImportLists;
 using NzbDrone.Core.Messaging.Events;
+using NzbDrone.Core.MetadataSource;
 using NzbDrone.Core.Music;
 using NzbDrone.Core.Parser;
 using NzbDrone.Core.Parser.Model;
@@ -22,6 +23,9 @@ public sealed class SpotifyNavidromeImportList(
     IParsingService parsing,
     IAppFolderInfo folders,
     IArtistService artists,
+    IAlbumService albums,
+    Lazy<ISearchForNewArtist> artistSearch,
+    Lazy<ISearchForNewAlbum> albumSearch,
     IMainDatabase database,
     IEventAggregator events,
     Logger logger) : ImportListBase<SpotifyNavidromeImportListSettings>(status, config, parsing, logger)
@@ -59,7 +63,7 @@ public sealed class SpotifyNavidromeImportList(
             return [];
         }
 
-        lock (Locks.GetOrAdd(Definition.Id, _ => new object()))
+        lock (ListLock(Definition.Id))
         {
             try
             {
@@ -76,9 +80,18 @@ public sealed class SpotifyNavidromeImportList(
                     _ => MonitorMode.None
                 };
 
+                // SkyHook depends on the import-list factory. Resolve it only after provider registration.
+                var metadata = new LidarrMetadata(artists, albums, artistSearch.Value, albumSearch.Value);
+                var resolver = new ImportResolver(metadata.Local, metadata.Search, message => _logger.Warn(message),
+                    () => Thread.Sleep(500), cause => (cause as NzbDrone.Common.Http.HttpException)?.Response?.StatusCode);
                 var entries = refresh.Run(Settings.PlaylistIds, monitor, Settings.AddFeaturedArtists,
-                    SnapshotStore.DestinationKey(uri, owner), owner, Settings.Prefix ?? "", Settings.MakePublic, Settings.MatchThreshold);
-                return CleanupListItems(entries.Select(entry => new ImportListItemInfo { Artist = entry.Artist, Album = entry.Album }));
+                    SnapshotStore.DestinationKey(uri, owner), owner, Settings.Prefix ?? "", Settings.MakePublic,
+                    Settings.MatchThreshold, resolver);
+                return CleanupListItems(entries.Select(entry => new ImportListItemInfo
+                {
+                    Artist = entry.Artist, Album = entry.Album,
+                    ArtistMusicBrainzId = entry.ArtistId, AlbumMusicBrainzId = entry.AlbumId
+                }));
 
                 IReadOnlyDictionary<string, LidarrCatalogTrack[]> ReadCatalog(IEnumerable<SpotifyTrack> tracks)
                 {
@@ -125,6 +138,8 @@ public sealed class SpotifyNavidromeImportList(
         }
     }
 
+    internal static object ListLock(int id) => Locks.GetOrAdd(id, _ => new object());
+
     internal static SnapshotStore OpenStore(IAppFolderInfo folders, int id) =>
         new(Path.Combine(folders.AppDataFolder, "spotify-to-navidrome"), id);
 
@@ -133,7 +148,7 @@ public sealed class SpotifyNavidromeImportList(
     private static string DownloadSpotify(Uri address)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, address);
-        request.Headers.UserAgent.ParseAdd("spotify-to-navidrome/0.1.8");
+        request.Headers.UserAgent.ParseAdd("spotify-to-navidrome/0.1.9");
         request.Headers.Accept.ParseAdd("text/html");
         request.Headers.AcceptLanguage.ParseAdd("en-US");
         using var response = Http.Send(request);

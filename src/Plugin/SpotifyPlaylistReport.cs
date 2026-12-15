@@ -3,6 +3,7 @@ using NLog;
 using NzbDrone.Common.EnvironmentInfo;
 using NzbDrone.Core.Datastore;
 using NzbDrone.Core.ImportLists;
+using NzbDrone.Core.Messaging.Commands;
 using NzbDrone.Core.Messaging.Events;
 using NzbDrone.Core.Music;
 
@@ -10,16 +11,36 @@ namespace SpotifyNavidrome.Lidarr;
 
 public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderInfo folders, IArtistService artists,
     IMainDatabase database, Logger logger)
-    : IHandle<ImportListSyncCompleteEvent>
+    : IHandle<CommandExecutedEvent>
 {
     private static readonly object WriteLock = new();
 
-    public void Handle(ImportListSyncCompleteEvent message)
+    public void Handle(CommandExecutedEvent message)
     {
+        var command = message.Command;
+        if (command.Body is not ImportListSyncCommand sync) return;
+
         lock (WriteLock)
         {
             try
             {
+                // Scheduled batches can run with no lists due. Only update lists fetched by this command.
+                foreach (var list in lists.All().Where(list => list.Settings is SpotifyNavidromeImportListSettings
+                    && (sync.DefinitionId is null || list.Id == sync.DefinitionId)))
+                {
+                    lock (SpotifyNavidromeImportList.ListLock(list.Id))
+                    {
+                        var store = SpotifyNavidromeImportList.OpenStore(folders, list.Id);
+                        var state = store.Read();
+                        if (sync.DefinitionId is null && !(state.LastFetchedUtc >= command.StartedAt)) continue;
+                        var failure = command.Status == CommandStatus.Completed && command.Result != CommandResult.Unsuccessful
+                            ? null : sync.DefinitionId is null ? "Shared Lidarr import batch failed." : "Lidarr list import failed.";
+                        if (failure == state.CommandFailure) continue;
+                        state.CommandFailure = failure;
+                        store.Write(state);
+                    }
+                }
+
                 WriteReports();
             }
             catch (Exception ex)
@@ -99,7 +120,7 @@ public sealed class SpotifyPlaylistReport(IImportListFactory lists, IAppFolderIn
         {
             var playlist = state.Playlists.GetValueOrDefault(id);
             var destination = destinationKey is null ? null : playlist?.Destinations.GetValueOrDefault(destinationKey);
-            yield return new ReportPlaylist(list.Name, id, playlist, destination, lidarrWebUri);
+            yield return new ReportPlaylist(list.Name, id, playlist, destination, lidarrWebUri, state.CommandFailure);
         }
     }
 }

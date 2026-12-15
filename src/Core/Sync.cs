@@ -6,13 +6,16 @@ namespace SpotifyNavidrome;
 
 public enum MonitorMode { None, SpecificAlbum, EntireArtist }
 
-public sealed record ImportEntry(string Artist, string? Album = null);
-public sealed record PlaylistHealth(string Name, int? Available, int? Total, bool SpotifyFailed, bool NavidromeFailed, int UnresolvedAlbums);
+public sealed record ImportEntry(string Artist, string? Album = null, string? ArtistId = null, string? AlbumId = null);
+public sealed record PlaylistHealth(string Name, int? Available, int? Total, bool SpotifyFailed, bool NavidromeFailed,
+    int UnresolvedAlbums, int LookupFailures = 0);
 public enum PlaylistRefreshFailure { Spotify, Navidrome }
 public sealed record PlaylistSyncResult(PlaylistSnapshot Snapshot, DateTimeOffset SyncedAt, Dictionary<string, string?> MatchedAlbums);
 
 public sealed class ImportListState
 {
+    public DateTime? LastFetchedUtc { get; set; }
+    public string? CommandFailure { get; set; }
     public Dictionary<string, PlaylistState> Playlists { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> Albums { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, SpotifyAlbumPosition> AlbumPositions { get; init; } = new(StringComparer.Ordinal);
@@ -21,6 +24,7 @@ public sealed class ImportListState
 
 public sealed class PlaylistState
 {
+    public Dictionary<string, ImportLookup[]> Imports { get; set; } = new(StringComparer.Ordinal);
     public PlaylistSnapshot? Snapshot { get; set; }
     public PlaylistHealth? Health { get; set; }
     public Dictionary<string, DestinationState> Destinations { get; init; } = new(StringComparer.Ordinal);
@@ -80,9 +84,10 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
     MusicBrainzClient? musicBrainz = null)
 {
     public ImportEntry[] Run(IEnumerable<string> ids, MonitorMode monitor, bool featured, string destinationKey,
-        string owner, string prefix, bool isPublic, double threshold)
+        string owner, string prefix, bool isPublic, double threshold, ImportResolver? resolver = null)
     {
         var state = store.Read();
+        state.LastFetchedUtc = DateTime.UtcNow;
         var entries = new List<ImportEntry>();
         var albumLookup = new NavidromeAlbumLookup(navidrome);
         var recordingLookup = new RecordingLookup(spotify, musicBrainz, state, report);
@@ -145,21 +150,13 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
                     {
                         unresolved++;
                     }
-                    else
-                    {
-                        entries.Add(new ImportEntry(track.Artists[0], album));
-                    }
                 }
 
                 snapshot = snapshot with { Tracks = snapshot.Tracks.Select(track => track with { Album = resolved[track.Id] }).ToArray() };
                 playlist.Snapshot = snapshot;
             }
-            else
-            {
-                entries.AddRange(snapshot.Tracks.SelectMany(track => featured ? track.Artists : track.Artists.Take(1))
-                    .Select(artist => new ImportEntry(artist)));
-            }
 
+            playlist.Imports.Clear();
             playlist.Health = new PlaylistHealth(snapshot.Name, null, snapshot.Tracks.Length, false, false, unresolved);
             store.Write(state);
 
@@ -178,6 +175,27 @@ public sealed class PlaylistRefresh(IPlaylistSource spotify, INavidrome navidrom
                 destination.RefreshFailure = PlaylistRefreshFailure.Navidrome;
             }
 
+            foreach (var track in snapshot.Tracks.DistinctBy(track => track.Id))
+            {
+                var specific = monitor == MonitorMode.SpecificAlbum;
+                if (specific && string.IsNullOrWhiteSpace(track.Album))
+                {
+                    playlist.Imports[track.Id] = [new(track.Artists[0], null, LookupStatus.AlbumUnknown)];
+                    continue;
+                }
+
+                var artists = !specific && featured ? track.Artists : track.Artists.Take(1);
+                var requests = artists.Select(artist => new ImportEntry(artist, specific ? track.Album : null));
+                if (resolver is null)
+                    entries.AddRange(requests);
+                else
+                    playlist.Imports[track.Id] = requests.Select(request => resolver.Resolve(request, entries)).ToArray();
+            }
+
+            var failures = playlist.Imports.Values.SelectMany(items => items)
+                .Where(item => item.Status != LookupStatus.AlbumUnknown && ImportLookup.IsFailure(item.Status))
+                .Distinct().Count();
+            playlist.Health = playlist.Health with { LookupFailures = failures };
             store.Write(state);
         }
 

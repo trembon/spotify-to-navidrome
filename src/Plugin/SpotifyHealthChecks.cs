@@ -79,6 +79,11 @@ public sealed class SpotifyMissingTracksHealthCheck(ILocalizationService localiz
                 {
                     issues.Add($"{state.Name}: {state.UnresolvedAlbums} tracks with unknown albums");
                 }
+
+                if (state.LookupFailures > 0)
+                {
+                    issues.Add($"{state.Name}: {state.LookupFailures} unresolved Lidarr lookups");
+                }
             }
 
             return issues.Count == 0 ? new HealthCheck(GetType()) : Result(HealthCheckResult.Warning,

@@ -292,6 +292,7 @@ try
     Equal(false, multiple.Contains("/album/"));
     Equal(true, multiple.Contains("<strong>Pending</strong> · Waiting for a successful sync · 3 tracks"));
     Equal(3, multiple.Split("<tr data-status=\"pending\">").Length - 1);
+    VerifyImports(directory.FullName);
     VerifyRecordingFallback(directory.FullName, listId);
     VerifyAlternateRecordingTitles(directory.FullName, listId);
 }
@@ -530,6 +531,90 @@ static HttpResponseMessage MusicBrainzReply(string album, params Guid[] releases
         relations = releases.Select(id => new { type = "free streaming", release = new { id } })
     }))
 };
+
+static void VerifyImports(string directory)
+{
+    var artist = Guid.NewGuid().ToString();
+    var album = Guid.NewGuid().ToString();
+    var warnings = new List<string>();
+    var searches = new List<string>();
+    var delays = 0;
+    var outage = true;
+    var local = new MetadataIds(Guid.NewGuid().ToString());
+    ImportResolver Resolver() => new(request => request.Artist == "Wham" ? local : null, request =>
+    {
+        searches.Add(request.Artist);
+        return request.Artist switch
+        {
+            "Broken" when outage => throw new HttpRequestException("private URL", null, HttpStatusCode.InternalServerError),
+            "Timeout" => throw new TimeoutException(),
+            "Invalid" => throw new JsonException(),
+            "Incomplete" => [new(null, album)],
+            "Missing" => [],
+            _ => [new(artist, request.Album is null ? null : album), new(Guid.NewGuid().ToString(), album)]
+        };
+    }, warnings.Add, () => delays++);
+
+    var entries = new List<ImportEntry>();
+    var resolver = Resolver();
+    Equal(LookupStatus.Existing, resolver.Resolve(new("Wham"), entries).Status);
+    Equal(0, searches.Count);
+    Equal(local.ArtistId, entries.Single().ArtistId);
+    Equal(LookupStatus.Resolved, resolver.Resolve(new("Wham!"), entries).Status);
+    Equal(artist, entries.Last().ArtistId);
+    Equal(LookupStatus.ArtistNotFound, resolver.Resolve(new("Missing"), entries).Status);
+    Equal(LookupStatus.AlbumNotFound, resolver.Resolve(new("Missing", "Album"), entries).Status);
+    Equal(LookupStatus.Failed, resolver.Resolve(new("Invalid"), entries).Status);
+    Equal(LookupStatus.Failed, resolver.Resolve(new("Incomplete", "Album"), entries).Status);
+    Equal(0, delays);
+    Equal(LookupStatus.Failed, resolver.Resolve(new("Timeout"), entries).Status);
+    Equal(1, delays);
+    Equal(2, entries.Count);
+
+    var store = new SnapshotStore(directory, 901);
+    File.WriteAllText(Path.Combine(directory, "901.json"), """{"Playlists":{"one":{"Health":{"Name":"Old"}}}}""");
+    Equal(0, store.Read().Playlists["one"].Imports.Count);
+    var source = new FakeSpotify(new PlaylistSnapshot("one", "Winter", [
+        new("a", "Last Christmas", ["Wham!"], 1000, "LAST CHRISTMAS"),
+        new("b", "Outage", ["Broken"], 1000, "<Bad & Album>"),
+        new("c", "After", ["Other"], 1000, "After"),
+        new("d", "Unknown", ["Unknown"], 1000)
+    ]));
+    source.Playlists["two"] = source.Snapshot with { Id = "two" };
+    var refresh = new PlaylistRefresh(source, new FakeNavidrome(), store, warnings.Add);
+    ImportEntry[] Run() => refresh.Run(["one", "two"], MonitorMode.SpecificAlbum, false, "owner",
+        "owner", "", true, .85, Resolver());
+    searches.Clear();
+    Sequence([new("Wham!", "LAST CHRISTMAS", artist, album), new("Other", "After", artist, album)], Run());
+    Sequence(["Wham!", "Broken", "Broken", "Other"], searches);
+    Equal(2, delays);
+    Equal(false, warnings.Any(message => message.Contains("private URL")));
+    Equal(2, warnings.Count(message => message.Contains("HTTP 500")));
+    var state = store.Read().Playlists["one"];
+    Equal(1, state.Health!.LookupFailures);
+    Equal(1, state.Health.UnresolvedAlbums);
+    Equal(LookupStatus.Failed, store.Read().Playlists["two"].Imports["b"].Single().Status);
+    PlaylistStatusReport.Write(directory, [new ReportPlaylist("List", "one", state, state.Destinations["owner"],
+        CommandFailure: "Shared Lidarr import batch failed.")], new Dictionary<string, LidarrCatalogTrack[]>());
+    var html = File.ReadAllText(Path.Combine(directory, PlaylistStatusReport.FileName));
+    foreach (var label in new[] { "Lookup failed · &lt;Bad &amp; Album&gt;", "2 unresolved lookups",
+        "Shared Lidarr import batch failed.", "data-import=\"Resolved\"", "data-import=\"AlbumUnknown\"", "id=\"import-status\"" })
+        Equal(true, html.Contains(label));
+    var stale = new DestinationState
+    {
+        RefreshFailure = PlaylistRefreshFailure.Navidrome,
+        LastSuccessfulSync = new PlaylistSyncResult(source.Snapshot with { Tracks = [source.Snapshot.Tracks[0]] },
+            DateTimeOffset.UtcNow, new())
+    };
+    PlaylistStatusReport.Write(directory, [new ReportPlaylist("List", "one", state, stale)],
+        new Dictionary<string, LidarrCatalogTrack[]>());
+    var staleHtml = File.ReadAllText(Path.Combine(directory, PlaylistStatusReport.FileName));
+    Equal(true, staleHtml.Contains("<tr data-status=\"pending\"><td>New</td><th scope=\"row\">Outage</th>"));
+    Equal(true, staleHtml.Contains("Lookup failed · &lt;Bad &amp; Album&gt;"));
+    outage = false;
+    Equal(3, Run().Length);
+    Equal(0, store.Read().Playlists["one"].Health!.LookupFailures);
+}
 
 static IEnumerable<ReportPlaylist> FailingReport(ReportPlaylist playlist)
 {
